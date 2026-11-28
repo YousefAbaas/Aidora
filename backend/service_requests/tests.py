@@ -1,4 +1,7 @@
-from django.test import TestCase, override_settings
+import threading
+
+from django.db import close_old_connections, connection
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from accounts.models import Notification, RefugeeProfile, User
 from organizations.models import Organization, Service
@@ -637,3 +640,126 @@ class OrganizationRequestActionIsolationTests(TestCase):
         self.request_record.refresh_from_db()
         self.assertEqual(self.request_record.status, "approved")
         self.assertIsNotNone(self.request_record.approved_at)
+
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ConcurrentQRScanTests(TransactionTestCase):
+    """Concurrent handover scans must produce one successful transition only."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.owner = User.objects.create_user(
+            username="concurrent_qr_owner",
+            email="concurrent-qr-owner@example.com",
+            password="TestPassword123!",
+            role="refugee",
+            is_verified=True,
+        )
+        volunteer_user = User.objects.create_user(
+            username="concurrent_qr_volunteer",
+            email="concurrent-qr-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        service = Service.objects.create(
+            name="Concurrent QR Service",
+            description="Concurrency test",
+            icon="food",
+            service_type="food",
+        )
+        organization = Organization.objects.create(
+            name="Concurrent QR Organization",
+            title="Concurrent QR Organization",
+            about="Concurrency test",
+        )
+        self.request_record = ServiceRequest.objects.create(
+            refugee=self.owner.refugee_profile,
+            service=service,
+            organization=organization,
+            family_members=1,
+            description="Concurrent handover",
+            location="Test location",
+            status="approved",
+        )
+        volunteer = volunteer_user.volunteer_profile
+        volunteer.organization = organization
+        volunteer.qr_code = "concurrent-qr-volunteer"
+        volunteer.profile_completed = True
+        volunteer.save(
+            update_fields=["organization", "qr_code", "profile_completed"]
+        )
+        Task.objects.create(
+            service_request_id=self.request_record,
+            volunteer_id=volunteer,
+            title="Completed delivery",
+            instructions="Ready for handover",
+            status="completed",
+        )
+        self.url = f"/api/requests/{self.request_record.id}/scan-qr/"
+        self.access_token = str(RefreshToken.for_user(self.owner).access_token)
+
+    def test_two_simultaneous_scans_complete_the_request_once(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "This row-lock concurrency regression requires PostgreSQL."
+            )
+
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+
+        def submit_scan():
+            close_old_connections()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.access_token}"
+                )
+                barrier.wait(timeout=10)
+                response = client.post(
+                    self.url,
+                    {"qr_code": "concurrent-qr-volunteer"},
+                    format="json",
+                    secure=True,
+                )
+                results.append((response.status_code, response.data))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        workers = [
+            threading.Thread(target=submit_scan, daemon=True)
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+
+        self.assertFalse(
+            any(worker.is_alive() for worker in workers),
+            "Concurrent scan requests did not finish within the timeout.",
+        )
+        self.assertEqual(errors, [], f"Worker request failed: {errors}")
+        self.assertEqual(
+            sorted(status_code for status_code, _ in results),
+            [200, 400],
+        )
+        self.assertTrue(
+            any(
+                data.get("error") == "Request already completed"
+                for status_code, data in results
+                if status_code == 400
+            )
+        )
+
+        self.request_record.refresh_from_db()
+        self.assertEqual(self.request_record.status, "completed")
+        self.assertIsNotNone(self.request_record.received_at)
