@@ -488,9 +488,45 @@ class OrganizationRequestActionIsolationTests(TestCase):
             location="Private location",
             status="pending",
         )
+        self.other_org_request = ServiceRequest.objects.create(
+            refugee=User.objects.create_user(
+                username="other_org_refugee",
+                email="other-org-refugee@example.com",
+                password="TestPassword123!",
+                role="refugee",
+            ).refugee_profile,
+            service=service,
+            organization=self.other_org_user.organization,
+            family_members=1,
+            description="Another organization's private request",
+            location="Another private location",
+            status="pending",
+        )
         self.details_url = f"/api/requests/org/requests/{self.request_record.id}/"
         self.approve_url = f"/api/requests/org/requests/{self.request_record.id}/approve/"
         self.reject_url = f"/api/requests/org/requests/{self.request_record.id}/reject/"
+
+    def test_organization_request_list_contains_only_its_own_tenant_data(self):
+        self.client.force_authenticate(user=self.owner_user)
+
+        response = self.client.get("/api/requests/org/requests/")
+
+        self.assertEqual(response.status_code, 200)
+        returned_ids = {item["id"] for item in response.data}
+        self.assertEqual(returned_ids, {self.request_record.id})
+        self.assertNotIn(self.other_org_request.id, returned_ids)
+
+    def test_status_filter_does_not_expand_the_organization_scope(self):
+        self.client.force_authenticate(user=self.owner_user)
+
+        response = self.client.get(
+            "/api/requests/org/requests/?status=pending"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        returned_ids = {item["id"] for item in response.data}
+        self.assertEqual(returned_ids, {self.request_record.id})
+        self.assertNotIn(self.other_org_request.id, returned_ids)
 
     def test_other_organization_cannot_read_request_details(self):
         self.client.force_authenticate(user=self.other_org_user)
