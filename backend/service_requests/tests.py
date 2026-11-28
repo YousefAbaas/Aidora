@@ -1,6 +1,6 @@
 from django.test import TestCase, override_settings
 
-from accounts.models import RefugeeProfile, User
+from accounts.models import Notification, RefugeeProfile, User
 from organizations.models import Organization, Service
 
 from .models import ServiceRequest, Task
@@ -539,6 +539,10 @@ class OrganizationRequestActionIsolationTests(TestCase):
         self.assertEqual(response.status_code, 404)
         self.request_record.refresh_from_db()
         self.assertEqual(self.request_record.status, "pending")
+        self.assertEqual(
+            Notification.objects.filter(user=self.request_record.refugee.user).count(),
+            0,
+        )
 
     def test_other_organization_cannot_reject_request(self):
         self.client.force_authenticate(user=self.other_org_user)
@@ -550,6 +554,10 @@ class OrganizationRequestActionIsolationTests(TestCase):
         self.assertEqual(response.status_code, 404)
         self.request_record.refresh_from_db()
         self.assertEqual(self.request_record.status, "pending")
+        self.assertEqual(
+            Notification.objects.filter(user=self.request_record.refugee.user).count(),
+            0,
+        )
 
     def test_owning_organization_can_approve_request(self):
         self.client.force_authenticate(user=self.owner_user)
