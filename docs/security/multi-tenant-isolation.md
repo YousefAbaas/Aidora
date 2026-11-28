@@ -58,7 +58,7 @@ From the `backend/` directory:
 python manage.py test service_requests
 ```
 
-The repository's Django CI workflow runs the full backend test suite against PostgreSQL. The concurrent QR regression specifically requires that PostgreSQL test database. A successful local test run or a successful GitHub Actions run must be recorded separately; the presence of these test cases alone is not evidence that the latest commit has passed CI.
+The repository's Django CI workflow runs the full backend test suite against PostgreSQL. All six concurrency regressions specifically require that PostgreSQL test database. A successful local test run or a successful GitHub Actions run must be recorded separately; the presence of these test cases alone is not evidence that the latest commit has passed CI.
 
 ## Scope and limitations
 
