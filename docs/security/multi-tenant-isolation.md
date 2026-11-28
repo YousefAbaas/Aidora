@@ -36,6 +36,10 @@ The suite verifies:
 - A volunteer's completed task for a different request cannot be reused as proof to complete the current request.
 - Two simultaneous QR scans against the same approved request produce exactly one successful completion; the second request observes the completed state and is rejected.
 - Two simultaneous volunteer updates that request conflicting `completed` and `failed` states produce one accepted transition and one rejection; the persisted task state and rejection reason remain consistent.
+- Concurrent `approve` and `reject` actions on one pending request produce one winning decision, one rejected transition, and exactly one matching notification.
+- Duplicate concurrent approvals produce one state transition and one approval notification.
+- Duplicate concurrent rejections produce one state transition and one rejection notification.
+- An approval racing with the refugee's QR handover produces a consistent serial outcome: either the scan observes the still-pending request and is rejected, or it observes the committed approval and completes the handover. The approval notification is created exactly once.
 
 These are API-level tests: they send requests through Django REST Framework's test client and then inspect persisted model state. This checks both the HTTP authorization result and the absence of unauthorized database side effects.
 
@@ -44,7 +48,7 @@ These are API-level tests: they send requests through Django REST Framework's te
 - `OrganizationRequestsAPIView` scopes the list queryset to `request.user.organization`.
 - `RequestDetailsAPIView` scopes the detail queryset by organization and primary key.
 - `ApproveButtonAPIView` and `RejectButtonAPIView` scope their locked queryset by organization and primary key inside `transaction.atomic()`.
-- The database transaction and row lock protect the status transition from concurrent organization actions; tenant filtering determines which organization is allowed to reach that transition. `ScanQRAPIView` similarly locks the owning `ServiceRequest` row before checking its state and completing handover. `ConcurrentQRScanTests` uses `TransactionTestCase`, separate request threads, and PostgreSQL row locks to exercise two scans racing for the same request. The PostgreSQL concurrency tests cover both QR handover and conflicting volunteer task updates. They use `TransactionTestCase`, separate request threads, and database row locks. Both tests are skipped on non-PostgreSQL databases because SQLite does not provide equivalent `select_for_update()` semantics.
+- The database transaction and row lock protect the status transition from concurrent organization actions; tenant filtering determines which organization is allowed to reach that transition. `ScanQRAPIView` similarly locks the owning `ServiceRequest` row before checking its state and completing handover. `ConcurrentQRScanTests` uses `TransactionTestCase`, separate request threads, and PostgreSQL row locks to exercise two scans racing for the same request. The six PostgreSQL concurrency regressions cover QR replay, conflicting volunteer task transitions, competing approve/reject decisions, duplicate approvals, duplicate rejections, and approval-versus-handover ordering. They use `TransactionTestCase`, separate request threads, and database row locks. All six are skipped on non-PostgreSQL databases because SQLite does not provide equivalent `select_for_update()` semantics.
 
 ## Running the tests
 
