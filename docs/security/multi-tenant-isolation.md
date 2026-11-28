@@ -32,6 +32,8 @@ The suite verifies:
 - A foreign organization cannot approve or reject that request.
 - Denied actions leave the request pending and create no refugee notification.
 - The owning organization can approve its own pending request.
+- A volunteer's previously valid QR code is rejected after the volunteer is transferred to a different organization, even when an old task is marked completed.
+- A volunteer's completed task for a different request cannot be reused as proof to complete the current request.
 
 These are API-level tests: they send requests through Django REST Framework's test client and then inspect persisted model state. This checks both the HTTP authorization result and the absence of unauthorized database side effects.
 
@@ -54,4 +56,4 @@ The repository's Django CI workflow runs the full backend test suite against Pos
 
 ## Scope and limitations
 
-These tests cover the organization-facing service-request endpoints. They do not prove isolation for every model or endpoint in the application. Other tenant-sensitive areas—volunteer applications, organization services, uploaded files, notifications, and any future reporting/export endpoints—need their own access-control tests. They also do not replace a production security review or database-level tenant enforcement.
+These tests cover organization-facing service-request endpoints and selected volunteer-to-refugee QR handover flows. They do not prove isolation for every model or endpoint in the application. Other tenant-sensitive areas—volunteer applications, organization services, uploaded files, notifications, and any future reporting/export endpoints—need their own access-control tests. They also do not replace a production security review or database-level tenant enforcement.
