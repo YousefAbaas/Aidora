@@ -1,0 +1,57 @@
+# Multi-Tenant Isolation: Security Regression Tests
+
+## Security objective
+
+Aidora stores assistance requests for multiple organizations in the same database. An authenticated organization account must only be able to discover, read, approve, or reject requests assigned to the organization linked to that account. Guessing or changing a request ID must not cross that boundary.
+
+This is application-level tenant isolation: each request is scoped by the authenticated user's organization, rather than trusting an organization ID supplied by the client.
+
+## Data-access boundary
+
+The organization endpoints under `/api/requests/org/` are expected to enforce the following rules:
+
+| Operation | Required scope | Expected result for another organization's request |
+| --- | --- | --- |
+| List requests | `ServiceRequest.organization = request.user.organization` | Request is absent |
+| Filter list by status | Apply status filter *after* tenant scope | Foreign request remains absent |
+| Read request detail | Filter by both tenant and request ID | 404 |
+| Approve request | Lock and select by tenant and request ID inside a transaction | 404; no state change or notification |
+| Reject request | Lock and select by tenant and request ID inside a transaction | 404; no state change or notification |
+
+Returning 404 for an out-of-tenant identifier avoids confirming whether another tenant's record exists.
+
+## Regression coverage
+
+The tests in `backend/service_requests/tests.py`, class `OrganizationRequestActionIsolationTests`, exercise two separate organization accounts and requests belonging to both organizations.
+
+The suite verifies:
+
+- The authenticated organization's list contains its own request and excludes the other organization's request.
+- Adding a status query parameter does not widen the tenant scope.
+- A foreign organization cannot read another organization's request by guessing its numeric ID.
+- A foreign organization cannot approve or reject that request.
+- Denied actions leave the request pending and create no refugee notification.
+- The owning organization can approve its own pending request.
+
+These are API-level tests: they send requests through Django REST Framework's test client and then inspect persisted model state. This checks both the HTTP authorization result and the absence of unauthorized database side effects.
+
+## Related controls
+
+- `OrganizationRequestsAPIView` scopes the list queryset to `request.user.organization`.
+- `RequestDetailsAPIView` scopes the detail queryset by organization and primary key.
+- `ApproveButtonAPIView` and `RejectButtonAPIView` scope their locked queryset by organization and primary key inside `transaction.atomic()`.
+- The database transaction and row lock protect the status transition from concurrent organization actions; tenant filtering determines which organization is allowed to reach that transition.
+
+## Running the tests
+
+From the `backend/` directory:
+
+```bash
+python manage.py test service_requests
+```
+
+The repository's Django CI workflow runs the full backend test suite against PostgreSQL. A successful local test run or a successful GitHub Actions run must be recorded separately; the presence of these test cases alone is not evidence that the latest commit has passed CI.
+
+## Scope and limitations
+
+These tests cover the organization-facing service-request endpoints. They do not prove isolation for every model or endpoint in the application. Other tenant-sensitive areas—volunteer applications, organization services, uploaded files, notifications, and any future reporting/export endpoints—need their own access-control tests. They also do not replace a production security review or database-level tenant enforcement.
