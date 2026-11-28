@@ -179,6 +179,77 @@ class ScanQRAuthorizationTests(TestCase):
         self.assertEqual(self.req.status, "completed")
         self.assertIsNotNone(self.req.received_at)
 
+    def test_volunteer_transferred_to_another_organization_cannot_use_old_qr(self):
+        Task.objects.create(
+            service_request_id=self.req,
+            volunteer_id=self.volunteer,
+            title="Previously assigned delivery",
+            instructions="Complete delivery before transfer",
+            status="completed",
+        )
+        new_org = Organization.objects.create(
+            name="QR Transfer Destination",
+            title="QR Transfer Destination",
+            about="New organization after volunteer transfer",
+        )
+        self.volunteer.organization = new_org
+        self.volunteer.save(update_fields=["organization"])
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self._token(self.owner)}"
+        )
+
+        response = self.client.post(
+            self.url,
+            {"qr_code": "qr-assigned-volunteer"},
+            format="json",
+            secure=True,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.req.refresh_from_db()
+        self.assertEqual(self.req.status, "approved")
+        self.assertIsNone(self.req.received_at)
+
+    def test_volunteer_qr_from_another_request_cannot_complete_this_request(self):
+        other_refugee = User.objects.create_user(
+            username="qr_other_request_owner",
+            email="qr-other-request-owner@example.com",
+            password="TestPassword123!",
+            role="refugee",
+            is_verified=True,
+        )
+        other_request = ServiceRequest.objects.create(
+            refugee=other_refugee.refugee_profile,
+            service=self.req.service,
+            organization=self.org,
+            family_members=1,
+            description="Different request",
+            location="Different location",
+            status="approved",
+        )
+        Task.objects.create(
+            service_request_id=other_request,
+            volunteer_id=self.volunteer,
+            title="Different delivery",
+            instructions="Complete a different request",
+            status="completed",
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self._token(self.owner)}"
+        )
+
+        response = self.client.post(
+            self.url,
+            {"qr_code": self.volunteer.qr_code},
+            format="json",
+            secure=True,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.req.refresh_from_db()
+        self.assertEqual(self.req.status, "approved")
+        self.assertIsNone(self.req.received_at)
+
     def test_assigned_volunteers_pending_task_cannot_complete_request(self):
         Task.objects.create(
             service_request_id=self.req,
