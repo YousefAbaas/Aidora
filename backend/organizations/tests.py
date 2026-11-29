@@ -82,7 +82,7 @@ class TaskReportOrganizationAuthorizationTests(TestCase):
             about="Organization A",
             user=self.organization_user,
         )
-        Organization.objects.create(
+        self.other_organization = Organization.objects.create(
             name="Task Report Org B",
             title="Task Report Org B",
             about="Organization B",
@@ -160,6 +160,287 @@ class TaskReportOrganizationAuthorizationTests(TestCase):
         self.task.refresh_from_db()
         self.assertEqual(self.volunteer.points, 12)
         self.assertTrue(self.task.report_reviewed)
+
+    def test_previous_organization_cannot_read_or_score_after_reverification_elsewhere(self):
+        self.volunteer.organization = self.other_organization
+        self.volunteer.profile_completed = True
+        self.volunteer.save(update_fields=["organization", "profile_completed"])
+        self.client.force_authenticate(user=self.organization_user)
+
+        original_points = self.volunteer.points
+        read_response = self.client.get(self.url)
+        patch_response = self.client.patch(
+            self.url,
+            {"points": 999},
+            format="json",
+        )
+
+        self.assertEqual(read_response.status_code, 404)
+        self.assertEqual(patch_response.status_code, 404)
+        self.volunteer.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(self.volunteer.points, original_points)
+        self.assertFalse(self.task.report_reviewed)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class TaskReportVolunteerTransferRaceTests(TransactionTestCase):
+    """Report scoring must re-check tenant membership after a transfer lock wait."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.old_org_user = User.objects.create_user(
+            username="task_report_old_org",
+            email="task-report-old-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.old_org = Organization.objects.create(
+            name="Task Report Old Organization",
+            title="Task Report Old Organization",
+            about="Organization currently owning the task",
+            user=self.old_org_user,
+        )
+        self.new_org_user = User.objects.create_user(
+            username="task_report_new_org",
+            email="task-report-new-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.new_org = Organization.objects.create(
+            name="Task Report New Organization",
+            title="Task Report New Organization",
+            about="Organization receiving the volunteer",
+            user=self.new_org_user,
+        )
+
+        self.volunteer_user = User.objects.create_user(
+            username="task_report_volunteer",
+            email="task-report-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer = self.volunteer_user.volunteer_profile
+        self.volunteer.organization = self.old_org
+        self.volunteer.full_name = "Task Report Volunteer"
+        self.volunteer.profile_completed = True
+        self.volunteer.points = 17
+        self.volunteer.verification_pin = "4321"
+        self.volunteer.qr_code = "task-report-old-qr"
+        self.volunteer.save(
+            update_fields=[
+                "organization",
+                "full_name",
+                "profile_completed",
+                "points",
+                "verification_pin",
+                "qr_code",
+                "updated_at",
+            ]
+        )
+
+        refugee_user = User.objects.create_user(
+            username="task_report_refugee",
+            email="task-report-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+        )
+        service = Service.objects.create(
+            name="Task Report Transfer Service",
+            description="Concurrent report scoring and volunteer transfer",
+            icon="food",
+            service_type="food",
+        )
+        service_request = ServiceRequest.objects.create(
+            refugee=refugee_user.refugee_profile,
+            service=service,
+            organization=self.old_org,
+            family_members=1,
+            description="Completed task report during transfer",
+            location="Test location",
+            status="completed",
+        )
+        self.task = Task.objects.create(
+            service_request_id=service_request,
+            volunteer_id=self.volunteer,
+            title="Task report transfer race",
+            instructions="Must not score after transfer",
+            status="completed",
+        )
+        self.application = VolunteerApplication.objects.create(
+            user=self.volunteer_user,
+            organization=self.new_org,
+            phone_number="123456789",
+            why_volunteer="I want to support the receiving organization.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+
+        self.old_org_token = str(
+            RefreshToken.for_user(self.old_org_user).access_token
+        )
+        self.new_org_token = str(
+            RefreshToken.for_user(self.new_org_user).access_token
+        )
+        self.report_url = f"/api/organizations/tasks/{self.task.pk}/report/"
+
+    def test_report_scoring_waits_for_transfer_then_returns_404_without_side_effects(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("This row-lock race regression requires PostgreSQL.")
+
+        profile_save_paused = threading.Event()
+        release_profile_save = threading.Event()
+        scoring_started = threading.Event()
+        scoring_finished = threading.Event()
+        worker_backend_pid = {}
+        results = {}
+        errors = []
+
+        original_profile_save = VolunteerProfile.save
+
+        def pause_transfer_save(profile, *args, **kwargs):
+            if (
+                profile.pk == self.volunteer.pk
+                and profile.organization_id == self.new_org.pk
+                and not profile.profile_completed
+            ):
+                # The approval signal has acquired the volunteer profile lock.
+                profile_save_paused.set()
+                if not release_profile_save.wait(timeout=10):
+                    raise TimeoutError(
+                        "Timed out waiting to release volunteer profile row lock"
+                    )
+            return original_profile_save(profile, *args, **kwargs)
+
+        def approve_transfer():
+            connections.close_all()
+            try:
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.new_org_token}"
+                )
+                response = client.patch(
+                    f"/api/organizations/applications/{self.application.pk}/update-status/",
+                    {"status": "approved"},
+                    format="json",
+                    secure=True,
+                )
+                results["approval"] = response.status_code
+            except Exception as exc:
+                errors.append(f"approval worker: {exc!r}")
+            finally:
+                connections.close_all()
+
+        def score_report_from_old_tenant():
+            connections.close_all()
+            try:
+                db = connections["default"]
+                db.ensure_connection()
+                worker_backend_pid["pid"] = db.connection.get_backend_pid()
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.old_org_token}"
+                )
+                scoring_started.set()
+                response = client.patch(
+                    self.report_url,
+                    {"points": 999},
+                    format="json",
+                    secure=True,
+                )
+                results["scoring"] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"report scoring worker: {exc!r}")
+            finally:
+                scoring_finished.set()
+                connections.close_all()
+
+        approval_thread = threading.Thread(
+            target=approve_transfer,
+            daemon=True,
+        )
+        scoring_thread = threading.Thread(
+            target=score_report_from_old_tenant,
+            daemon=True,
+        )
+
+        with (
+            patch.object(VolunteerProfile, "save", new=pause_transfer_save),
+            patch("accounts.signals.send_verification_pin"),
+        ):
+            approval_thread.start()
+            try:
+                self.assertTrue(
+                    profile_save_paused.wait(timeout=10),
+                    "Transfer approval did not reach its locked profile update.",
+                )
+
+                scoring_thread.start()
+                self.assertTrue(
+                    scoring_started.wait(timeout=10),
+                    "The report-scoring worker did not start.",
+                )
+
+                deadline = time.monotonic() + 8
+                waited_on_profile_lock = False
+                last_activity = None
+                while time.monotonic() < deadline:
+                    if scoring_finished.is_set():
+                        break
+                    pid = worker_backend_pid.get("pid")
+                    if pid is not None:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                """
+                                SELECT state, wait_event_type, wait_event, query
+                                FROM pg_stat_activity
+                                WHERE pid = %s
+                                """,
+                                [pid],
+                            )
+                            last_activity = cursor.fetchone()
+                        if (
+                            last_activity
+                            and last_activity[1] == "Lock"
+                            and "accounts_volunteerprofile" in last_activity[3].lower()
+                        ):
+                            waited_on_profile_lock = True
+                            break
+                    time.sleep(0.01)
+
+                self.assertTrue(
+                    waited_on_profile_lock,
+                    "Report scoring did not wait on volunteer profile lock; "
+                    f"finished={scoring_finished.is_set()}, results={results}, "
+                    f"errors={errors}, pid={worker_backend_pid.get('pid')}, "
+                    f"last_activity={last_activity!r}",
+                )
+            finally:
+                release_profile_save.set()
+                approval_thread.join(timeout=20)
+                if scoring_thread.ident is not None:
+                    scoring_thread.join(timeout=20)
+
+        self.assertFalse(approval_thread.is_alive())
+        self.assertFalse(scoring_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results["approval"], 200)
+        self.assertEqual(results["scoring"][0], 404)
+
+        self.volunteer.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(self.volunteer.organization, self.new_org)
+        self.assertFalse(self.volunteer.profile_completed)
+        self.assertIsNone(self.volunteer.qr_code)
+        self.assertEqual(self.volunteer.points, 17)
+        self.assertFalse(self.task.report_reviewed)
 
 
 @override_settings(SECURE_SSL_REDIRECT=False)
