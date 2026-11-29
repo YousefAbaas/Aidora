@@ -183,6 +183,17 @@ class OrganizationRequestSerializer(serializers.ModelSerializer):
     
 from django.utils.timezone import now
 
+
+def _volunteer_is_current_for_task(task):
+    """Expose current volunteer details only to the task's owning tenant."""
+    volunteer = task.volunteer_id
+    return bool(
+        volunteer
+        and volunteer.profile_completed
+        and volunteer.organization_id == task.service_request_id.organization_id
+    )
+
+
 class OrganizationTaskSerializer(serializers.ModelSerializer):
     volunteer_id = serializers.SerializerMethodField()
     full_name = serializers.SerializerMethodField()
@@ -202,17 +213,17 @@ class OrganizationTaskSerializer(serializers.ModelSerializer):
         ]
 
     def get_volunteer_id(self, obj):
-        if obj.volunteer_id:
+        if _volunteer_is_current_for_task(obj):
             return f"#{obj.volunteer_id.id}"
         return None
 
     def get_full_name(self, obj):
-        if obj.volunteer_id:
+        if _volunteer_is_current_for_task(obj):
             return obj.volunteer_id.full_name
         return None
 
     def get_current_city(self, obj):
-        if obj.volunteer_id:
+        if _volunteer_is_current_for_task(obj):
             return obj.volunteer_id.current_city
         return None
 
@@ -327,9 +338,7 @@ class AssignTaskResponseSerializer(serializers.ModelSerializer):
 
 class TaskSerializer(serializers.ModelSerializer):
 
-    volunteer_full_name = serializers.CharField(
-        source='volunteer_id.full_name'
-    )
+    volunteer_full_name = serializers.SerializerMethodField()
     location = serializers.CharField(
         source='service_request_id.location'
     )
@@ -349,6 +358,11 @@ class TaskSerializer(serializers.ModelSerializer):
             'date',
             'rejection_reason',
         ]
+
+    def get_volunteer_full_name(self, obj):
+        if _volunteer_is_current_for_task(obj):
+            return obj.volunteer_id.full_name
+        return None
 
     def get_date(self, obj):
 
