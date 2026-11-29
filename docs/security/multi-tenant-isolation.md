@@ -60,6 +60,10 @@ python manage.py test service_requests
 
 The repository's Django CI workflow runs the full backend test suite against PostgreSQL. All six concurrency regressions specifically require that PostgreSQL test database. A successful local test run or a successful GitHub Actions run must be recorded separately; the presence of these test cases alone is not evidence that the latest commit has passed CI.
 
+## Volunteer application tenant isolation
+
+The organization application list returns volunteer contact and profile fields, so its queryset and status filter must remain scoped to the authenticated organization's applications. Status changes must also select the application by both application ID and organization ID before mutating it. `OrganizationApplicationTenantIsolationTests` checks that another tenant's volunteer email/profile data is not returned, status filters cannot widen the list, and a cross-tenant approval attempt returns 404 without changing the foreign application or resetting its volunteer profile.
+
 ## Volunteer assignment and transfer concurrency
 
 - `AssignTaskListAPIView` and `AssignTaskAPIView` lock the approved request and the current volunteer profile before creating a task. This serializes assignment against the volunteer-profile row lock used during organization re-approval and transfer. `AssignTaskListVolunteerTransferRaceTests` proves that the list-based route waits for a concurrent transfer, re-evaluates the volunteer's organization and verification state after the lock is released, and creates neither a task nor an assignment notification for the old organization.
