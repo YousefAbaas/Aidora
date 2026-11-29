@@ -1341,9 +1341,7 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
                 worker_backend_pid["pid"] = db.connection.get_backend_pid()
 
                 client = APIClient()
-                client.credentials(
-                    HTTP_AUTHORIZATION=f"Bearer {self.volunteer_token}"
-                )
+                client.force_authenticate(user=self.volunteer_user)
                 update_started.set()
                 response = client.patch(
                     self.task_update_url,
@@ -1351,19 +1349,12 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
                     format="json",
                     secure=True,
                 )
-                results["update"] = response.status_code
+                results["update"] = (response.status_code, response.data)
             except Exception as exc:
                 errors.append(f"task update worker: {exc!r}")
             finally:
                 update_finished.set()
                 connections.close_all()
-
-        # The volunteer's own JWT is deliberately minted here, after fixture
-        # creation, so the concurrent request follows the real authenticated API.
-        from rest_framework_simplejwt.tokens import RefreshToken
-        self.volunteer_token = str(
-            RefreshToken.for_user(self.volunteer_user).access_token
-        )
 
         approval_thread = threading.Thread(
             target=approve_transfer,
@@ -1435,7 +1426,7 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
         self.assertFalse(update_thread.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(results["approval"], 200)
-        self.assertEqual(results["update"], 404)
+        self.assertEqual(results["update"][0], 404)
 
         self.volunteer.refresh_from_db()
         self.task.refresh_from_db()
