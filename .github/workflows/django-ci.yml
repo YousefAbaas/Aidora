@@ -3,7 +3,7 @@ name: Django CI
 on:
   workflow_dispatch:
   push:
-    branches: ["main", "test/security-multi-tenant-regression", "fix/task-assignment-volunteer-transfer-race", "test/security-volunteer-application-tenant-isolation", "fix/security-reassign-task-serialization", "fix/security-task-update-volunteer-transfer-race"]
+    branches: ["main", "test/security-multi-tenant-regression", "fix/task-assignment-volunteer-transfer-race", "test/security-volunteer-application-tenant-isolation", "fix/security-reassign-task-serialization", "fix/security-task-update-volunteer-transfer-race", "fix/security-volunteer-task-read-transfer-race"]
   pull_request:
     branches: ["main"]
 

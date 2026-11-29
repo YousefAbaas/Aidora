@@ -1435,3 +1435,177 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
         self.assertIsNone(self.volunteer.qr_code)
         self.assertEqual(self.task.status, "pending")
         self.assertIsNone(self.task.rejection_reason)
+
+    def test_task_read_endpoints_wait_for_transfer_before_authorizing(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("This row-lock race regression requires PostgreSQL.")
+
+        endpoints = {
+            "task_detail": self.task_update_url,
+            "task_list": "/api/requests/volunteer/tasks/",
+            "volunteer_home": "/api/requests/volunteer/home/",
+        }
+        transfer_lock_acquired = threading.Event()
+        release_transfer = threading.Event()
+        started = {name: threading.Event() for name in endpoints}
+        finished = {name: threading.Event() for name in endpoints}
+        worker_pids = {}
+        results = {}
+        errors = []
+
+        original_profile_save = VolunteerProfile.save
+
+        def pause_transfer_save(profile, *args, **kwargs):
+            if (
+                profile.pk == self.volunteer.pk
+                and profile.organization_id == self.new_org.pk
+                and not profile.profile_completed
+            ):
+                transfer_lock_acquired.set()
+                if not release_transfer.wait(timeout=10):
+                    raise TimeoutError(
+                        "Timed out waiting to release volunteer profile row lock"
+                    )
+            return original_profile_save(profile, *args, **kwargs)
+
+        def approve_transfer():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.new_org_token}"
+                )
+                response = client.patch(
+                    f"/api/organizations/applications/{self.application.pk}/update-status/",
+                    {"status": "approved"},
+                    format="json",
+                    secure=True,
+                )
+                results["approval"] = response.status_code
+            except Exception as exc:
+                errors.append(f"approval worker: {exc!r}")
+            finally:
+                connections.close_all()
+
+        def read_task_endpoint(name, url):
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                db = connections["default"]
+                db.ensure_connection()
+                worker_pids[name] = db.connection.get_backend_pid()
+
+                client = APIClient()
+                client.force_authenticate(user=self.volunteer_user)
+                started[name].set()
+                response = client.get(url, secure=True)
+                results[name] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"{name} worker: {exc!r}")
+            finally:
+                finished[name].set()
+                connections.close_all()
+
+        approval_thread = threading.Thread(
+            target=approve_transfer,
+            daemon=True,
+        )
+        read_threads = {
+            name: threading.Thread(
+                target=read_task_endpoint,
+                args=(name, url),
+                daemon=True,
+            )
+            for name, url in endpoints.items()
+        }
+
+        with (
+            patch.object(VolunteerProfile, "save", new=pause_transfer_save),
+            patch("accounts.signals.send_verification_pin"),
+        ):
+            approval_thread.start()
+            try:
+                self.assertTrue(
+                    transfer_lock_acquired.wait(timeout=10),
+                    "Transfer approval did not acquire the volunteer profile lock.",
+                )
+
+                for thread in read_threads.values():
+                    thread.start()
+                for name in endpoints:
+                    self.assertTrue(
+                        started[name].wait(timeout=10),
+                        f"{name} read worker did not start.",
+                    )
+
+                deadline = time.monotonic() + 8
+                waiting_on_profile_lock = set()
+                last_activity = []
+                while time.monotonic() < deadline:
+                    if any(event.is_set() for event in finished.values()):
+                        break
+
+                    pids = list(worker_pids.values())
+                    if len(pids) == len(endpoints):
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                """
+                                SELECT pid, wait_event_type, query
+                                FROM pg_stat_activity
+                                WHERE pid = ANY(%s)
+                                """,
+                                [pids],
+                            )
+                            last_activity = cursor.fetchall()
+
+                        waiting_pids = {
+                            row[0]
+                            for row in last_activity
+                            if row[1] == "Lock"
+                            and "accounts_volunteerprofile" in row[2].lower()
+                        }
+                        waiting_on_profile_lock = {
+                            name
+                            for name, pid in worker_pids.items()
+                            if pid in waiting_pids
+                        }
+                        if waiting_on_profile_lock == set(endpoints):
+                            break
+                    time.sleep(0.01)
+
+                self.assertEqual(
+                    waiting_on_profile_lock,
+                    set(endpoints),
+                    "Every volunteer task read must wait on the profile lock; "
+                    f"finished={sorted(name for name, event in finished.items() if event.is_set())}, "
+                    f"results={results}, errors={errors}, "
+                    f"pids={worker_pids}, activity={last_activity!r}",
+                )
+            finally:
+                release_transfer.set()
+                approval_thread.join(timeout=20)
+                for thread in read_threads.values():
+                    if thread.ident is not None:
+                        thread.join(timeout=20)
+
+        self.assertFalse(approval_thread.is_alive())
+        self.assertTrue(
+            all(not thread.is_alive() for thread in read_threads.values())
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(results["approval"], 200)
+
+        # The real approval signal transfers the volunteer and clears the
+        # verification state. Every old-tenant read must be denied afterwards.
+        for name in endpoints:
+            self.assertEqual(results[name][0], 403, (name, results[name]))
+
+        self.volunteer.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(self.volunteer.organization, self.new_org)
+        self.assertFalse(self.volunteer.profile_completed)
+        self.assertIsNone(self.volunteer.qr_code)
+        self.assertEqual(self.task.status, "pending")

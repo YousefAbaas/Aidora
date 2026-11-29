@@ -80,3 +80,10 @@ These tests cover organization-facing service-request endpoints and selected vol
 ## Volunteer task updates and organization transfer concurrency
 
 `TaskUpdateAPIView` must not authorize a status transition using a volunteer profile instance loaded before its transaction. It first locks the task row, then separately locks the volunteer profile and rechecks that the profile is still verified and belongs to the task's organization. The lock order is `Task -> VolunteerProfile`, matching the failed-task reassignment path. A transfer that commits while the update waits therefore causes the old-tenant update to return 404 without changing the task. `TaskUpdateVolunteerTransferRaceTests` exercises this ordering through the real organization-application approval endpoint and confirms the task remains pending after the volunteer is transferred. The PostgreSQL-only test observes the database lock wait through `pg_stat_activity`; it is skipped on databases without equivalent row-lock semantics.
+
+
+## Volunteer task reads and organization transfer concurrency
+
+Volunteer-facing task reads must use the current verified `VolunteerProfile`, not a reverse-relation instance that may have been cached before an organization transfer. `VolunteerHomeAPIView`, `VolunteerTasksAPIView`, and `TaskUpdateAPIView.get()` therefore acquire a row lock on the volunteer profile inside `transaction.atomic()` before reading tasks. The transaction remains open until aggregate/list queries, pagination, and serializer data have been evaluated. The approval signal uses the same profile row lock while changing the organization and clearing verification, so each read is serialized either before or after the transfer.
+
+`TaskUpdateVolunteerTransferRaceTests.test_task_read_endpoints_wait_for_transfer_before_authorizing` starts the real organization-application approval flow, pauses it while it owns the profile row lock, and starts the detail, list, and home reads concurrently. It verifies that all three database sessions wait on `accounts_volunteerprofile` and that all three requests are denied after the transfer commits. The regression requires PostgreSQL row-lock semantics.

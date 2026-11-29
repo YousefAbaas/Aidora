@@ -10,6 +10,22 @@ from .models import ServiceRequest
 from .serializers import ServiceRequestCreateSerializer
 from accounts.permissions import IsRole
 from .permissions import IsProfileCompleted
+from accounts.models import VolunteerProfile
+
+
+def _lock_verified_volunteer_profile(user):
+    """Lock the current verified profile for a volunteer task read.
+
+    Call inside transaction.atomic() and keep the transaction open until all
+    task querysets and serializer data have been evaluated. This serializes
+    reads with the organization-transfer signal, which locks this same row.
+    """
+    return VolunteerProfile.objects.select_for_update().filter(
+        user_id=user.pk,
+        profile_completed=True,
+        organization_id__isnull=False,
+    ).first()
+
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
@@ -88,48 +104,50 @@ class VolunteerHomeAPIView(APIView):
     allowed_roles = ["volunteer"]
 
     def get(self, request):
-        volunteer = request.user.volunteer_profile
-        if not volunteer.profile_completed or volunteer.organization_id is None:
-            raise PermissionDenied("Volunteer PIN verification is required.")
+        # The transfer approval signal locks this profile row before changing
+        # its organization and clearing PIN verification. Hold the same lock
+        # until every task query and serializer has been evaluated.
+        with transaction.atomic():
+            volunteer = _lock_verified_volunteer_profile(request.user)
+            if volunteer is None:
+                raise PermissionDenied("Volunteer PIN verification is required.")
 
-        # 🔹 معلومات المتطوع
-        full_name = volunteer.full_name
+            full_name = volunteer.full_name
+            profile_image = None
+            if volunteer.profile_image:
+                profile_image = request.build_absolute_uri(
+                    volunteer.profile_image.url
+                )
 
-        profile_image = None
-        if volunteer.profile_image:
-          profile_image = request.build_absolute_uri(
-        volunteer.profile_image.url
-              )
-        # 🔹 كل المهام تبعه
-        tasks = Task.objects.filter(
-            volunteer_id=volunteer,
-            service_request_id__organization_id=volunteer.organization_id,
-        )
+            tasks = Task.objects.filter(
+                volunteer_id=volunteer,
+                service_request_id__organization_id=volunteer.organization_id,
+            )
 
-        # 🔹 الإحصائيات
-        stats = tasks.aggregate(
-            completed=Count('id', filter=Q(status='completed')),
-            failed=Count('id', filter=Q(status='failed')),
-            pending=Count('id', filter=Q(status='pending')),
-        )
+            stats = tasks.aggregate(
+                completed=Count('id', filter=Q(status='completed')),
+                failed=Count('id', filter=Q(status='failed')),
+                pending=Count('id', filter=Q(status='pending')),
+            )
 
-        # 🔹 آخر 3 مهام (الأحدث)
-        last_tasks = tasks.select_related('service_request_id__service')\
-                          .order_by('-created_at')[:3]
+            last_tasks = list(
+                tasks.select_related('service_request_id__service')
+                .order_by('-created_at')[:3]
+            )
 
-        from .serializers import TaskHomeSerializer
-        last_tasks_data = TaskHomeSerializer(
-            last_tasks,
-            many=True,
-            context={'request': request}  # 🔥 مهم
-        ).data
+            from .serializers import TaskHomeSerializer
+            last_tasks_data = TaskHomeSerializer(
+                last_tasks,
+                many=True,
+                context={'request': request},
+            ).data
 
-        return Response({
-            "full_name": full_name,
-            "profile_image": profile_image,
-            "statistics": stats,
-            "recent_tasks": last_tasks_data
-        })
+            return Response({
+                "full_name": full_name,
+                "profile_image": profile_image,
+                "statistics": stats,
+                "recent_tasks": last_tasks_data,
+            })
 
 from rest_framework.generics import ListAPIView
 from .serializers import TaskListSerializer
@@ -140,8 +158,8 @@ class VolunteerTasksAPIView(ListAPIView):
     allowed_roles = ["volunteer"]
 
     def get_queryset(self):
-        volunteer = self.request.user.volunteer_profile
-        if not volunteer.profile_completed or volunteer.organization_id is None:
+        volunteer = _lock_verified_volunteer_profile(self.request.user)
+        if volunteer is None:
             raise PermissionDenied("Volunteer PIN verification is required.")
 
         status_filter = self.request.query_params.get('status', 'all')
@@ -156,15 +174,18 @@ class VolunteerTasksAPIView(ListAPIView):
         return queryset.order_by('-created_at')
 
     def list(self, request, *args, **kwargs):
-        queryset = self.get_queryset()
+        # Pagination, count queries, row retrieval and serialization must all
+        # run while the volunteer profile lock is held.
+        with transaction.atomic():
+            queryset = self.get_queryset()
 
-        page = self.paginate_queryset(queryset)
-        if page is not None:
-            serializer = self.get_serializer(page, many=True)
-            return self.get_paginated_response(serializer.data)
+            page = self.paginate_queryset(queryset)
+            if page is not None:
+                serializer = self.get_serializer(page, many=True)
+                return self.get_paginated_response(serializer.data)
 
-        serializer = self.get_serializer(queryset, many=True)
-        return Response(serializer.data)        
+            serializer = self.get_serializer(queryset, many=True)
+            return Response(serializer.data)
 
 @extend_schema(tags=["Service Requests"])
 class TaskUpdateAPIView(APIView):
@@ -172,24 +193,30 @@ class TaskUpdateAPIView(APIView):
     allowed_roles = ["volunteer"]
 
     def get(self, request, id):
-        volunteer = request.user.volunteer_profile
-        if not volunteer.profile_completed or volunteer.organization_id is None:
-            return Response({"error": "Volunteer PIN verification is required"}, status=403)
+        # Lock and re-read the profile before using its tenant ID. A concurrent
+        # transfer must either wait for this read or commit before this check.
+        with transaction.atomic():
+            volunteer = _lock_verified_volunteer_profile(request.user)
+            if volunteer is None:
+                return Response(
+                    {"error": "Volunteer PIN verification is required"},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
-        try:
-            task = Task.objects.get(
+            task = Task.objects.filter(
                 id=id,
                 volunteer_id=volunteer,
                 service_request_id__organization_id=volunteer.organization_id,
                 status="pending",
-            )
-        except Task.DoesNotExist:
-            return Response({"error": "Task not found"}, status=404)
+            ).select_related("service_request_id").first()
 
-        return Response({
-            "title": task.title,
-            "request_display": f"Request#{str(task.service_request_id.id).zfill(4)}",
-        })
+            if task is None:
+                return Response({"error": "Task not found"}, status=404)
+
+            return Response({
+                "title": task.title,
+                "request_display": f"Request#{str(task.service_request_id.id).zfill(4)}",
+            })
 
     def patch(self, request, id):
         volunteer = request.user.volunteer_profile
