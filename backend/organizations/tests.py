@@ -61,6 +61,129 @@ class OrganizationModelTests(TestCase):
             )
 
 @override_settings(SECURE_SSL_REDIRECT=False)
+class OrganizationTaskHistoryPrivacyTests(TestCase):
+    """Historical tasks must not expose a volunteer's new-tenant profile."""
+
+    def setUp(self):
+        self.client = APIClient()
+        self.old_org_user = User.objects.create_user(
+            username="history_old_org",
+            email="history-old-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+        )
+        self.old_org = Organization.objects.create(
+            name="History Old Organization",
+            title="History Old Organization",
+            about="Former task owner",
+            user=self.old_org_user,
+        )
+        self.new_org_user = User.objects.create_user(
+            username="history_new_org",
+            email="history-new-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+        )
+        self.new_org = Organization.objects.create(
+            name="History New Organization",
+            title="History New Organization",
+            about="Current volunteer organization",
+            user=self.new_org_user,
+        )
+        self.refugee_user = User.objects.create_user(
+            username="history_refugee",
+            email="history-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+        )
+        self.service = Service.objects.create(
+            name="History Privacy Service",
+            description="Historical task privacy test",
+            icon="test",
+            service_type="food",
+        )
+        self.service_request = ServiceRequest.objects.create(
+            refugee=self.refugee_user.refugee_profile,
+            service=self.service,
+            organization=self.old_org,
+            family_members=1,
+            description="Historical request owned by old organization",
+            location="Old tenant location",
+            status="completed",
+        )
+
+        self.moved_user = User.objects.create_user(
+            username="history_moved_volunteer",
+            email="history-moved-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.moved_volunteer = self.moved_user.volunteer_profile
+        self.moved_volunteer.full_name = "Private New Tenant Name"
+        self.moved_volunteer.current_city = "Private New Tenant City"
+        self.moved_volunteer.organization = self.new_org
+        self.moved_volunteer.profile_completed = True
+        self.moved_volunteer.save()
+
+        self.current_user = User.objects.create_user(
+            username="history_current_volunteer",
+            email="history-current-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.current_volunteer = self.current_user.volunteer_profile
+        self.current_volunteer.full_name = "Current Tenant Volunteer"
+        self.current_volunteer.current_city = "Current Tenant City"
+        self.current_volunteer.organization = self.old_org
+        self.current_volunteer.profile_completed = True
+        self.current_volunteer.save()
+
+        self.moved_task = Task.objects.create(
+            service_request_id=self.service_request,
+            volunteer_id=self.moved_volunteer,
+            title="Historical task with transferred volunteer",
+            instructions="Historical assignment",
+            status="completed",
+        )
+        self.current_task = Task.objects.create(
+            service_request_id=self.service_request,
+            volunteer_id=self.current_volunteer,
+            title="Task with current volunteer",
+            instructions="Current assignment",
+            status="completed",
+        )
+        self.client.force_authenticate(user=self.old_org_user)
+
+    def test_task_list_hides_profile_details_for_volunteer_now_in_another_tenant(self):
+        response = self.client.get("/api/organizations/tasks/")
+        self.assertEqual(response.status_code, 200)
+
+        tasks = {item["id"]: item for item in response.data["tasks"]}
+        moved = tasks[self.moved_task.pk]
+        current = tasks[self.current_task.pk]
+
+        self.assertIsNone(moved["volunteer_full_name"])
+        self.assertNotIn("Private New Tenant Name", str(moved))
+        self.assertEqual(current["volunteer_full_name"], "Current Tenant Volunteer")
+
+    def test_dashboard_hides_profile_details_for_historical_transferred_volunteer(self):
+        response = self.client.get("/api/organizations/dashboard/")
+        self.assertEqual(response.status_code, 200)
+
+        tasks = {item["id"]: item for item in response.data["tasks"]}
+        moved = tasks[self.moved_task.pk]
+        current = tasks[self.current_task.pk]
+
+        self.assertIsNone(moved["volunteer_id"])
+        self.assertIsNone(moved["full_name"])
+        self.assertIsNone(moved["current_city"])
+        self.assertNotIn("Private New Tenant Name", str(moved))
+        self.assertNotIn("Private New Tenant City", str(moved))
+        self.assertEqual(current["full_name"], "Current Tenant Volunteer")
+        self.assertEqual(current["current_city"], "Current Tenant City")
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
 class TaskReportOrganizationAuthorizationTests(TestCase):
     def setUp(self):
         self.client = APIClient()
