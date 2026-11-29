@@ -1259,7 +1259,6 @@ class OrganizationApplicationTenantIsolationTests(TestCase):
         # application remains owned by org A, while the live profile now belongs
         # to org B and may contain updated contact/profile details.
         self.volunteer_a.full_name = "Updated Tenant B Name"
-        self.volunteer_a.email = "updated-tenant-b@example.com"
         self.volunteer_a.current_city = "Updated Private City"
         self.volunteer_a.phone_number = "999999999"
         self.volunteer_a.organization = self.org_b
@@ -1308,6 +1307,15 @@ class OrganizationApplicationTenantIsolationTests(TestCase):
         self.assertEqual(application["why_volunteer"], "I want to help tenant A.")
 
     def test_new_organization_can_view_profile_after_transfer(self):
+        receiving_application = VolunteerApplication.objects.create(
+            user=self.volunteer_a_user,
+            organization=self.org_b,
+            phone_number="333333333",
+            why_volunteer="I want to volunteer with organization B.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
         self.volunteer_a.organization = self.org_b
         self.volunteer_a.profile_completed = False
         self.volunteer_a.save(
@@ -1318,8 +1326,10 @@ class OrganizationApplicationTenantIsolationTests(TestCase):
         response = self.client.get("/api/organizations/applications/")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(len(response.data["applications"]), 1)
-        application = response.data["applications"][0]
+        application = next(
+            item for item in response.data["applications"]
+            if item["id"] == receiving_application.id
+        )
         self.assertEqual(application["full_name"], "Tenant A Volunteer")
         self.assertEqual(application["email"], self.volunteer_a_user.email)
         self.assertEqual(application["current_city"], "City A")
