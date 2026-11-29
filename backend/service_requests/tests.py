@@ -1,6 +1,9 @@
-from django.test import TestCase, override_settings
+import threading
 
-from accounts.models import RefugeeProfile, User
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase, override_settings
+
+from accounts.models import Notification, RefugeeProfile, User
 from organizations.models import Organization, Service
 
 from .models import ServiceRequest, Task
@@ -178,6 +181,77 @@ class ScanQRAuthorizationTests(TestCase):
         self.req.refresh_from_db()
         self.assertEqual(self.req.status, "completed")
         self.assertIsNotNone(self.req.received_at)
+
+    def test_volunteer_transferred_to_another_organization_cannot_use_old_qr(self):
+        Task.objects.create(
+            service_request_id=self.req,
+            volunteer_id=self.volunteer,
+            title="Previously assigned delivery",
+            instructions="Complete delivery before transfer",
+            status="completed",
+        )
+        new_org = Organization.objects.create(
+            name="QR Transfer Destination",
+            title="QR Transfer Destination",
+            about="New organization after volunteer transfer",
+        )
+        self.volunteer.organization = new_org
+        self.volunteer.save(update_fields=["organization"])
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self._token(self.owner)}"
+        )
+
+        response = self.client.post(
+            self.url,
+            {"qr_code": "qr-assigned-volunteer"},
+            format="json",
+            secure=True,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.req.refresh_from_db()
+        self.assertEqual(self.req.status, "approved")
+        self.assertIsNone(self.req.received_at)
+
+    def test_volunteer_qr_from_another_request_cannot_complete_this_request(self):
+        other_refugee = User.objects.create_user(
+            username="qr_other_request_owner",
+            email="qr-other-request-owner@example.com",
+            password="TestPassword123!",
+            role="refugee",
+            is_verified=True,
+        )
+        other_request = ServiceRequest.objects.create(
+            refugee=other_refugee.refugee_profile,
+            service=self.req.service,
+            organization=self.org,
+            family_members=1,
+            description="Different request",
+            location="Different location",
+            status="approved",
+        )
+        Task.objects.create(
+            service_request_id=other_request,
+            volunteer_id=self.volunteer,
+            title="Different delivery",
+            instructions="Complete a different request",
+            status="completed",
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self._token(self.owner)}"
+        )
+
+        response = self.client.post(
+            self.url,
+            {"qr_code": self.volunteer.qr_code},
+            format="json",
+            secure=True,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.req.refresh_from_db()
+        self.assertEqual(self.req.status, "approved")
+        self.assertIsNone(self.req.received_at)
 
     def test_assigned_volunteers_pending_task_cannot_complete_request(self):
         Task.objects.create(
@@ -488,9 +562,45 @@ class OrganizationRequestActionIsolationTests(TestCase):
             location="Private location",
             status="pending",
         )
+        self.other_org_request = ServiceRequest.objects.create(
+            refugee=User.objects.create_user(
+                username="other_org_refugee",
+                email="other-org-refugee@example.com",
+                password="TestPassword123!",
+                role="refugee",
+            ).refugee_profile,
+            service=service,
+            organization=self.other_org_user.organization,
+            family_members=1,
+            description="Another organization's private request",
+            location="Another private location",
+            status="pending",
+        )
         self.details_url = f"/api/requests/org/requests/{self.request_record.id}/"
         self.approve_url = f"/api/requests/org/requests/{self.request_record.id}/approve/"
         self.reject_url = f"/api/requests/org/requests/{self.request_record.id}/reject/"
+
+    def test_organization_request_list_contains_only_its_own_tenant_data(self):
+        self.client.force_authenticate(user=self.owner_user)
+
+        response = self.client.get("/api/requests/org/requests/")
+
+        self.assertEqual(response.status_code, 200)
+        returned_ids = {item["id"] for item in response.data}
+        self.assertEqual(returned_ids, {self.request_record.id})
+        self.assertNotIn(self.other_org_request.id, returned_ids)
+
+    def test_status_filter_does_not_expand_the_organization_scope(self):
+        self.client.force_authenticate(user=self.owner_user)
+
+        response = self.client.get(
+            "/api/requests/org/requests/?status=pending"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        returned_ids = {item["id"] for item in response.data}
+        self.assertEqual(returned_ids, {self.request_record.id})
+        self.assertNotIn(self.other_org_request.id, returned_ids)
 
     def test_other_organization_cannot_read_request_details(self):
         self.client.force_authenticate(user=self.other_org_user)
@@ -503,6 +613,10 @@ class OrganizationRequestActionIsolationTests(TestCase):
         self.assertEqual(response.status_code, 404)
         self.request_record.refresh_from_db()
         self.assertEqual(self.request_record.status, "pending")
+        self.assertEqual(
+            Notification.objects.filter(user=self.request_record.refugee.user).count(),
+            0,
+        )
 
     def test_other_organization_cannot_reject_request(self):
         self.client.force_authenticate(user=self.other_org_user)
@@ -514,6 +628,10 @@ class OrganizationRequestActionIsolationTests(TestCase):
         self.assertEqual(response.status_code, 404)
         self.request_record.refresh_from_db()
         self.assertEqual(self.request_record.status, "pending")
+        self.assertEqual(
+            Notification.objects.filter(user=self.request_record.refugee.user).count(),
+            0,
+        )
 
     def test_owning_organization_can_approve_request(self):
         self.client.force_authenticate(user=self.owner_user)
@@ -522,3 +640,528 @@ class OrganizationRequestActionIsolationTests(TestCase):
         self.request_record.refresh_from_db()
         self.assertEqual(self.request_record.status, "approved")
         self.assertIsNotNone(self.request_record.approved_at)
+
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ConcurrentQRScanTests(TransactionTestCase):
+    """Concurrent handover scans must produce one successful transition only."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.owner = User.objects.create_user(
+            username="concurrent_qr_owner",
+            email="concurrent-qr-owner@example.com",
+            password="TestPassword123!",
+            role="refugee",
+            is_verified=True,
+        )
+        volunteer_user = User.objects.create_user(
+            username="concurrent_qr_volunteer",
+            email="concurrent-qr-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        service = Service.objects.create(
+            name="Concurrent QR Service",
+            description="Concurrency test",
+            icon="food",
+            service_type="food",
+        )
+        organization = Organization.objects.create(
+            name="Concurrent QR Organization",
+            title="Concurrent QR Organization",
+            about="Concurrency test",
+        )
+        self.request_record = ServiceRequest.objects.create(
+            refugee=self.owner.refugee_profile,
+            service=service,
+            organization=organization,
+            family_members=1,
+            description="Concurrent handover",
+            location="Test location",
+            status="approved",
+        )
+        volunteer = volunteer_user.volunteer_profile
+        volunteer.organization = organization
+        volunteer.qr_code = "concurrent-qr-volunteer"
+        volunteer.profile_completed = True
+        volunteer.save(
+            update_fields=["organization", "qr_code", "profile_completed"]
+        )
+        Task.objects.create(
+            service_request_id=self.request_record,
+            volunteer_id=volunteer,
+            title="Completed delivery",
+            instructions="Ready for handover",
+            status="completed",
+        )
+        self.url = f"/api/requests/{self.request_record.id}/scan-qr/"
+        self.access_token = str(RefreshToken.for_user(self.owner).access_token)
+
+    def test_two_simultaneous_scans_complete_the_request_once(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "This row-lock concurrency regression requires PostgreSQL."
+            )
+
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+
+        def submit_scan():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.access_token}"
+                )
+                barrier.wait(timeout=10)
+                response = client.post(
+                    self.url,
+                    {"qr_code": "concurrent-qr-volunteer"},
+                    format="json",
+                    secure=True,
+                )
+                results.append((response.status_code, response.data))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                connections.close_all()
+
+        workers = [
+            threading.Thread(target=submit_scan, daemon=True)
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+
+        self.assertFalse(
+            any(worker.is_alive() for worker in workers),
+            "Concurrent scan requests did not finish within the timeout.",
+        )
+        self.assertEqual(errors, [], f"Worker request failed: {errors}")
+        self.assertEqual(
+            sorted(status_code for status_code, _ in results),
+            [200, 400],
+        )
+        self.assertTrue(
+            any(
+                data.get("error") == "Request already completed"
+                for status_code, data in results
+                if status_code == 400
+            )
+        )
+
+        self.request_record.refresh_from_db()
+        self.assertEqual(self.request_record.status, "completed")
+        self.assertIsNotNone(self.request_record.received_at)
+
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ConcurrentTaskTransitionTests(TransactionTestCase):
+    """Conflicting task updates must serialize into one valid state transition."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.volunteer_user = User.objects.create_user(
+            username="concurrent_task_volunteer",
+            email="concurrent-task-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+            is_verified=True,
+        )
+        refugee = User.objects.create_user(
+            username="concurrent_task_refugee",
+            email="concurrent-task-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+        )
+        organization = Organization.objects.create(
+            name="Concurrent Task Organization",
+            title="Concurrent Task Organization",
+            about="Concurrency test",
+        )
+        service = Service.objects.create(
+            name="Concurrent Task Service",
+            description="Concurrency test",
+            icon="food",
+            service_type="food",
+        )
+        request_record = ServiceRequest.objects.create(
+            refugee=refugee.refugee_profile,
+            service=service,
+            organization=organization,
+            family_members=1,
+            description="Concurrent task transition",
+            location="Test location",
+            status="approved",
+        )
+        volunteer = self.volunteer_user.volunteer_profile
+        volunteer.organization = organization
+        volunteer.profile_completed = True
+        volunteer.save(update_fields=["organization", "profile_completed"])
+        self.task = Task.objects.create(
+            service_request_id=request_record,
+            volunteer_id=volunteer,
+            title="Concurrent task",
+            instructions="Transition exactly once",
+            status="pending",
+        )
+        self.url = f"/api/requests/volunteer/tasks/{self.task.id}/update/"
+        self.access_token = str(
+            RefreshToken.for_user(self.volunteer_user).access_token
+        )
+
+    def test_completed_and_failed_updates_cannot_both_win(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "This row-lock concurrency regression requires PostgreSQL."
+            )
+
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+        updates = [
+            {"status": "completed"},
+            {"status": "failed", "rejection_reason": "Delivery could not be made"},
+        ]
+
+        def submit_update(payload):
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.access_token}"
+                )
+                barrier.wait(timeout=10)
+                response = client.patch(
+                    self.url,
+                    payload,
+                    format="json",
+                    secure=True,
+                )
+                results.append((response.status_code, response.data))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                connections.close_all()
+
+        workers = [
+            threading.Thread(target=submit_update, args=(payload,), daemon=True)
+            for payload in updates
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+
+        self.assertFalse(
+            any(worker.is_alive() for worker in workers),
+            "Concurrent task updates did not finish within the timeout.",
+        )
+        self.assertEqual(errors, [], f"Worker request failed: {errors}")
+        self.assertEqual(
+            sorted(status_code for status_code, _ in results),
+            [200, 400],
+        )
+        self.assertTrue(
+            any(
+                data.get("error") == "Only pending tasks can be updated"
+                for status_code, data in results
+                if status_code == 400
+            )
+        )
+
+        self.task.refresh_from_db()
+        self.assertIn(self.task.status, {"completed", "failed"})
+        if self.task.status == "completed":
+            self.assertEqual(self.task.rejection_reason, "")
+        else:
+            self.assertEqual(
+                self.task.rejection_reason,
+                "Delivery could not be made",
+            )
+
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ConcurrentOrganizationRequestActionTests(TransactionTestCase):
+    """Organization actions on one request must serialize without duplicate effects."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.org_user = User.objects.create_user(
+            username="concurrent_org_owner",
+            email="concurrent-org-owner@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.organization = Organization.objects.create(
+            name="Concurrent Action Organization",
+            title="Concurrent Action Organization",
+            about="Concurrency test",
+            user=self.org_user,
+        )
+        self.refugee_user = User.objects.create_user(
+            username="concurrent_action_refugee",
+            email="concurrent-action-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+            is_verified=True,
+        )
+        service = Service.objects.create(
+            name="Concurrent Action Service",
+            description="Concurrency test",
+            icon="food",
+            service_type="food",
+        )
+        self.request_record = ServiceRequest.objects.create(
+            refugee=self.refugee_user.refugee_profile,
+            service=service,
+            organization=self.organization,
+            family_members=1,
+            description="Concurrent organization action",
+            location="Test location",
+            status="pending",
+        )
+        self.org_token = str(RefreshToken.for_user(self.org_user).access_token)
+        self.refugee_token = str(
+            RefreshToken.for_user(self.refugee_user).access_token
+        )
+        self.approve_url = (
+            f"/api/requests/org/requests/{self.request_record.id}/approve/"
+        )
+        self.reject_url = (
+            f"/api/requests/org/requests/{self.request_record.id}/reject/"
+        )
+
+    def _run_concurrently(self, requests):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "This row-lock concurrency regression requires PostgreSQL."
+            )
+
+        barrier = threading.Barrier(len(requests))
+        results = []
+        errors = []
+
+        def submit(name, method, url, payload, token):
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+                barrier.wait(timeout=10)
+                if method == "post":
+                    response = client.post(
+                        url, payload, format="json", secure=True
+                    )
+                elif method == "patch":
+                    response = client.patch(
+                        url, payload, format="json", secure=True
+                    )
+                else:
+                    raise AssertionError(f"Unsupported test method: {method}")
+                results.append((name, response.status_code, response.data))
+            except Exception as exc:
+                errors.append(f"{name}: {exc!r}")
+            finally:
+                connections.close_all()
+
+        workers = [
+            threading.Thread(
+                target=submit,
+                args=(name, method, url, payload, token),
+                daemon=True,
+            )
+            for name, method, url, payload, token in requests
+        ]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+
+        self.assertFalse(
+            any(worker.is_alive() for worker in workers),
+            "Concurrent organization requests did not finish within timeout.",
+        )
+        self.assertEqual(errors, [], f"Worker request failed: {errors}")
+        self.assertEqual(len(results), len(requests))
+        return {name: (status_code, data) for name, status_code, data in results}
+
+    def test_simultaneous_approve_and_reject_allow_only_one_decision(self):
+        results = self._run_concurrently([
+            ("approve", "post", self.approve_url, {}, self.org_token),
+            (
+                "reject",
+                "post",
+                self.reject_url,
+                {"rejection_reason": "Eligibility criteria not met"},
+                self.org_token,
+            ),
+        ])
+
+        self.assertEqual(
+            sorted(status for status, _ in results.values()),
+            [200, 400],
+        )
+        self.assertEqual(
+            sum(status == 200 for status, _ in results.values()), 1
+        )
+        self.request_record.refresh_from_db()
+        self.assertIn(self.request_record.status, {"approved", "rejected"})
+        self.assertEqual(
+            Notification.objects.filter(
+                user=self.refugee_user,
+                notification_type=self.request_record.status,
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            Notification.objects.filter(user=self.refugee_user).count(), 1
+        )
+        if self.request_record.status == "approved":
+            self.assertIsNotNone(self.request_record.approved_at)
+            self.assertFalse(self.request_record.rejection_reason)
+        else:
+            self.assertTrue(self.request_record.rejection_reason)
+            self.assertIsNone(self.request_record.approved_at)
+
+    def test_two_simultaneous_approvals_create_one_notification(self):
+        results = self._run_concurrently([
+            ("approve_a", "post", self.approve_url, {}, self.org_token),
+            ("approve_b", "post", self.approve_url, {}, self.org_token),
+        ])
+
+        self.assertEqual(
+            sorted(status for status, _ in results.values()),
+            [200, 400],
+        )
+        self.request_record.refresh_from_db()
+        self.assertEqual(self.request_record.status, "approved")
+        self.assertIsNotNone(self.request_record.approved_at)
+        self.assertEqual(
+            Notification.objects.filter(
+                user=self.refugee_user,
+                notification_type="approved",
+            ).count(),
+            1,
+        )
+
+    def test_two_simultaneous_rejections_create_one_notification(self):
+        results = self._run_concurrently([
+            (
+                "reject_a",
+                "post",
+                self.reject_url,
+                {"rejection_reason": "Reason A"},
+                self.org_token,
+            ),
+            (
+                "reject_b",
+                "post",
+                self.reject_url,
+                {"rejection_reason": "Reason B"},
+                self.org_token,
+            ),
+        ])
+
+        self.assertEqual(
+            sorted(status for status, _ in results.values()),
+            [200, 400],
+        )
+        self.request_record.refresh_from_db()
+        self.assertEqual(self.request_record.status, "rejected")
+        self.assertIn(self.request_record.rejection_reason, {"Reason A", "Reason B"})
+        self.assertIsNone(self.request_record.approved_at)
+        self.assertEqual(
+            Notification.objects.filter(
+                user=self.refugee_user,
+                notification_type="rejected",
+            ).count(),
+            1,
+        )
+
+    def test_approval_racing_with_qr_handover_has_consistent_outcome(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        volunteer_user = User.objects.create_user(
+            username="approval_race_volunteer",
+            email="approval-race-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        volunteer = volunteer_user.volunteer_profile
+        volunteer.organization = self.organization
+        volunteer.qr_code = "approval-race-qr"
+        volunteer.profile_completed = True
+        volunteer.save(
+            update_fields=["organization", "qr_code", "profile_completed"]
+        )
+        Task.objects.create(
+            service_request_id=self.request_record,
+            volunteer_id=volunteer,
+            title="Completed delivery",
+            instructions="Ready for refugee handover",
+            status="completed",
+        )
+        refugee_token = str(
+            RefreshToken.for_user(self.refugee_user).access_token
+        )
+        scan_url = (
+            f"/api/requests/{self.request_record.id}/scan-qr/"
+        )
+
+        results = self._run_concurrently([
+            ("approve", "post", self.approve_url, {}, self.org_token),
+            (
+                "scan",
+                "post",
+                scan_url,
+                {"qr_code": "approval-race-qr"},
+                refugee_token,
+            ),
+        ])
+
+        approve_status, _ = results["approve"]
+        scan_status, scan_data = results["scan"]
+        self.assertEqual(approve_status, 200)
+        self.assertIn(scan_status, {200, 400})
+        if scan_status == 400:
+            self.assertEqual(scan_data.get("error"), "Request is not approved")
+
+        self.request_record.refresh_from_db()
+        self.assertEqual(
+            self.request_record.status,
+            "completed" if scan_status == 200 else "approved",
+        )
+        if scan_status == 200:
+            self.assertIsNotNone(self.request_record.received_at)
+        else:
+            self.assertIsNone(self.request_record.received_at)
+        self.assertEqual(
+            Notification.objects.filter(
+                user=self.refugee_user,
+                notification_type="approved",
+            ).count(),
+            1,
+        )
