@@ -700,3 +700,151 @@ class AssignTaskListVolunteerTransferRaceTests(TransactionTestCase):
             ).count(),
             0,
         )
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class OrganizationApplicationTenantIsolationTests(TestCase):
+    """Volunteer application PII and decisions must remain tenant-scoped."""
+
+    def setUp(self):
+        self.org_a_user = User.objects.create_user(
+            username="application_isolation_org_a",
+            email="application-isolation-org-a@example.com",
+            password="TestPassword123!",
+            role="organization",
+        )
+        self.org_a = Organization.objects.create(
+            name="Application Isolation Organization A",
+            title="Application Isolation Organization A",
+            about="Tenant A",
+            user=self.org_a_user,
+        )
+        self.org_b_user = User.objects.create_user(
+            username="application_isolation_org_b",
+            email="application-isolation-org-b@example.com",
+            password="TestPassword123!",
+            role="organization",
+        )
+        self.org_b = Organization.objects.create(
+            name="Application Isolation Organization B",
+            title="Application Isolation Organization B",
+            about="Tenant B",
+            user=self.org_b_user,
+        )
+
+        self.volunteer_a_user = User.objects.create_user(
+            username="application_isolation_volunteer_a",
+            email="application-isolation-volunteer-a@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer_a = self.volunteer_a_user.volunteer_profile
+        self.volunteer_a.full_name = "Tenant A Volunteer"
+        self.volunteer_a.current_city = "City A"
+        self.volunteer_a.organization = self.org_a
+        self.volunteer_a.profile_completed = True
+        self.volunteer_a.save(
+            update_fields=[
+                "full_name",
+                "current_city",
+                "organization",
+                "profile_completed",
+                "updated_at",
+            ]
+        )
+
+        self.volunteer_b_user = User.objects.create_user(
+            username="application_isolation_volunteer_b",
+            email="application-isolation-volunteer-b@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer_b = self.volunteer_b_user.volunteer_profile
+        self.volunteer_b.full_name = "Tenant B Confidential Volunteer"
+        self.volunteer_b.current_city = "Private City B"
+        self.volunteer_b.organization = self.org_b
+        self.volunteer_b.profile_completed = True
+        self.volunteer_b.verification_pin = "6789"
+        self.volunteer_b.qr_code = "application-isolation-org-b-qr"
+        self.volunteer_b.save(
+            update_fields=[
+                "full_name",
+                "current_city",
+                "organization",
+                "profile_completed",
+                "verification_pin",
+                "qr_code",
+                "updated_at",
+            ]
+        )
+
+        self.application_a = VolunteerApplication.objects.create(
+            user=self.volunteer_a_user,
+            organization=self.org_a,
+            phone_number="111111111",
+            why_volunteer="I want to help tenant A.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+        self.application_b = VolunteerApplication.objects.create(
+            user=self.volunteer_b_user,
+            organization=self.org_b,
+            phone_number="222222222",
+            why_volunteer="Confidential tenant B application.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.org_a_user)
+
+    def test_application_list_exposes_only_own_tenant_pii(self):
+        response = self.client.get("/api/organizations/applications/")
+
+        self.assertEqual(response.status_code, 200)
+        applications = response.data["applications"]
+        returned_ids = {item["id"] for item in applications}
+        returned_emails = {item["email"] for item in applications}
+
+        self.assertEqual(returned_ids, {self.application_a.id})
+        self.assertEqual(
+            returned_emails,
+            {self.volunteer_a_user.email},
+        )
+        self.assertNotIn(
+            self.volunteer_b_user.email,
+            returned_emails,
+        )
+
+    def test_status_filter_cannot_expand_application_tenant_scope(self):
+        response = self.client.get(
+            "/api/organizations/applications/?status=pending"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        returned_ids = {
+            item["id"] for item in response.data["applications"]
+        }
+        self.assertEqual(returned_ids, {self.application_a.id})
+        self.assertNotIn(self.application_b.id, returned_ids)
+
+    def test_organization_cannot_approve_foreign_application_or_reset_its_profile(self):
+        response = self.client.patch(
+            f"/api/organizations/applications/{self.application_b.id}/update-status/",
+            {"status": "approved"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+        self.application_b.refresh_from_db()
+        self.volunteer_b.refresh_from_db()
+        self.assertEqual(self.application_b.status, "pending")
+        self.assertEqual(self.volunteer_b.organization, self.org_b)
+        self.assertTrue(self.volunteer_b.profile_completed)
+        self.assertEqual(self.volunteer_b.verification_pin, "6789")
+        self.assertEqual(
+            self.volunteer_b.qr_code,
+            "application-isolation-org-b-qr",
+        )
