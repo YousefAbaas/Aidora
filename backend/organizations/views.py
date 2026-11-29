@@ -370,29 +370,49 @@ class ReassignTaskAPIView(APIView):
     allowed_roles = ["organization"]
 
     def patch(self, request, task_id):
-        task = get_object_or_404(
-            Task,
-            id=task_id,
-            service_request_id__organization=request.user.organization,
-            volunteer_id__profile_completed=True,
-        )
+        organization = getattr(request.user, "organization", None)
+        if organization is None:
+            return Response({"error": "Task not found"}, status=404)
 
-        # 🔒 فقط إذا كانت failed
-        if task.status != 'failed':
-            return Response(
-                {"error": "Only failed tasks can be reassigned"},
-                status=400
-            )
+        with transaction.atomic():
+            # Serialize reassign with volunteer task updates and other reassign
+            # requests. Lock only the Task row; lock the volunteer separately
+            # below so a concurrent organization transfer cannot use stale
+            # profile verification or tenant membership.
+            task = Task.objects.select_for_update(of=("self",)).filter(
+                id=task_id,
+                service_request_id__organization=organization,
+            ).first()
 
-        # 🔥 رجعها pending + احذف السبب
-        task.status = 'pending'
-        task.rejection_reason = None
-        task.save()
+            if task is None:
+                return Response({"error": "Task not found"}, status=404)
+
+            if task.status != "failed":
+                return Response(
+                    {"error": "Only failed tasks can be reassigned"},
+                    status=400,
+                )
+
+            if task.volunteer_id_id is None:
+                return Response({"error": "Task not found"}, status=404)
+
+            volunteer = VolunteerProfile.objects.select_for_update().filter(
+                pk=task.volunteer_id_id,
+                organization=organization,
+                profile_completed=True,
+            ).first()
+
+            if volunteer is None:
+                return Response({"error": "Task not found"}, status=404)
+
+            task.status = "pending"
+            task.rejection_reason = None
+            task.save(update_fields=["status", "rejection_reason", "updated_at"])
 
         return Response({
             "message": "Task reassigned successfully",
             "task_id": task.id,
-            "status": task.status
+            "status": task.status,
         })
 from .serializers import VolunteerListSerializer,ApprovedServiceRequestSerializer
 @extend_schema(tags=["Organizations"])
