@@ -449,8 +449,10 @@ class AssignTaskListAPIView(APIView):
             if Task.objects.filter(service_request_id=service_request).exists():
                 return Response({"error": "Task already assigned"}, status=400)
 
+            # Serialize assignment with concurrent volunteer re-approval or
+            # organization transfer, which locks and resets this profile.
             volunteer = get_object_or_404(
-                VolunteerProfile,
+                VolunteerProfile.objects.select_for_update(),
                 id=volunteer_id,
                 organization=organization,
                 profile_completed=True,
