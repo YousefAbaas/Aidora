@@ -1393,6 +1393,7 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
 
                 deadline = time.monotonic() + 8
                 waited_on_profile_lock = False
+                last_activity = None
                 while time.monotonic() < deadline:
                     if update_finished.is_set():
                         break
@@ -1401,17 +1402,17 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
                         with connection.cursor() as cursor:
                             cursor.execute(
                                 """
-                                SELECT wait_event_type, query
+                                SELECT state, wait_event_type, wait_event, query
                                 FROM pg_stat_activity
                                 WHERE pid = %s
                                 """,
                                 [pid],
                             )
-                            activity = cursor.fetchone()
+                            last_activity = cursor.fetchone()
                         if (
-                            activity
-                            and activity[0] == "Lock"
-                            and "accounts_volunteerprofile" in activity[1].lower()
+                            last_activity
+                            and last_activity[1] == "Lock"
+                            and "accounts_volunteerprofile" in last_activity[3].lower()
                         ):
                             waited_on_profile_lock = True
                             break
@@ -1419,7 +1420,10 @@ class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
 
                 self.assertTrue(
                     waited_on_profile_lock,
-                    "Task update did not wait for the in-flight volunteer transfer.",
+                    "Task update did not wait on volunteer profile lock; "
+                    f"finished={update_finished.is_set()}, results={results}, "
+                    f"errors={errors}, pid={worker_backend_pid.get('pid')}, "
+                    f"last_activity={last_activity!r}",
                 )
             finally:
                 release_profile_save.set()
