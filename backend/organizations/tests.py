@@ -1,8 +1,12 @@
-from django.db import IntegrityError
-from django.test import TestCase, override_settings
+import threading
+import time
+from unittest.mock import patch
+
+from django.db import IntegrityError, connection, connections
+from django.test import TestCase, TransactionTestCase, override_settings
 
 from .models import Organization, OrganizationService, Service
-from accounts.models import User, VolunteerApplication
+from accounts.models import Notification, User, VolunteerApplication, VolunteerProfile
 from rest_framework.test import APIClient
 from service_requests.models import ServiceRequest, Task
 
@@ -421,3 +425,278 @@ class ApplicationApprovalResetsVolunteerVerificationTests(TestCase):
         self.assertNotEqual(profile.verification_pin, "4321")
         self.assertIsNotNone(profile.pin_expires_at)
         self.assertIsNone(profile.qr_code)
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class AssignTaskListVolunteerTransferRaceTests(TransactionTestCase):
+    """The list assignment endpoint must serialize against volunteer transfer."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.old_org_user = User.objects.create_user(
+            username="assignment_race_old_org",
+            email="assignment-race-old-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.old_org = Organization.objects.create(
+            name="Assignment Race Old Organization",
+            title="Assignment Race Old Organization",
+            about="Organization before volunteer transfer",
+            user=self.old_org_user,
+        )
+        self.new_org_user = User.objects.create_user(
+            username="assignment_race_new_org",
+            email="assignment-race-new-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.new_org = Organization.objects.create(
+            name="Assignment Race New Organization",
+            title="Assignment Race New Organization",
+            about="Organization receiving volunteer transfer",
+            user=self.new_org_user,
+        )
+
+        self.volunteer_user = User.objects.create_user(
+            username="assignment_race_volunteer",
+            email="assignment-race-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer = self.volunteer_user.volunteer_profile
+        self.volunteer.organization = self.old_org
+        self.volunteer.full_name = "Assignment Race Volunteer"
+        self.volunteer.profile_completed = True
+        self.volunteer.verification_pin = "4321"
+        self.volunteer.qr_code = "assignment-race-old-qr"
+        self.volunteer.save(
+            update_fields=[
+                "organization",
+                "full_name",
+                "profile_completed",
+                "verification_pin",
+                "qr_code",
+                "updated_at",
+            ]
+        )
+
+        refugee_user = User.objects.create_user(
+            username="assignment_race_refugee",
+            email="assignment-race-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+        )
+        service = Service.objects.create(
+            name="Assignment Race Service",
+            description="Concurrent assignment fixture",
+            icon="food",
+            service_type="food",
+        )
+        self.request_record = ServiceRequest.objects.create(
+            refugee=refugee_user.refugee_profile,
+            service=service,
+            organization=self.old_org,
+            family_members=1,
+            description="Assignment concurrent with volunteer transfer",
+            location="Test location",
+            status="approved",
+        )
+        self.application = VolunteerApplication.objects.create(
+            user=self.volunteer_user,
+            organization=self.new_org,
+            phone_number="123456789",
+            why_volunteer="I want to support this organization.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+
+        self.old_org_token = str(
+            RefreshToken.for_user(self.old_org_user).access_token
+        )
+        self.new_org_token = str(
+            RefreshToken.for_user(self.new_org_user).access_token
+        )
+
+    def test_list_assignment_waits_for_transfer_and_rechecks_volunteer_tenant(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "This row-lock race regression requires PostgreSQL."
+            )
+
+        profile_save_paused = threading.Event()
+        release_profile_save = threading.Event()
+        assignment_started = threading.Event()
+        assignment_finished = threading.Event()
+        worker_backend_pid = {}
+        results = {}
+        errors = []
+
+        original_profile_save = VolunteerProfile.save
+
+        def pause_transfer_save(profile, *args, **kwargs):
+            if (
+                profile.pk == self.volunteer.pk
+                and profile.organization_id == self.new_org.pk
+                and not profile.profile_completed
+            ):
+                # The approval signal has already acquired select_for_update()
+                # on this row before it calls save().
+                profile_save_paused.set()
+                if not release_profile_save.wait(timeout=10):
+                    raise TimeoutError("Timed out waiting to release profile row lock")
+            return original_profile_save(profile, *args, **kwargs)
+
+        def approve_new_organization():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.new_org_token}"
+                )
+                response = client.patch(
+                    f"/api/organizations/applications/{self.application.pk}/update-status/",
+                    {"status": "approved"},
+                    format="json",
+                    secure=True,
+                )
+                results["approval"] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"approval worker: {exc!r}")
+            finally:
+                connections.close_all()
+
+        def assign_from_list_endpoint():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                db = connections["default"]
+                db.ensure_connection()
+                worker_backend_pid["pid"] = db.connection.get_backend_pid()
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.old_org_token}"
+                )
+                assignment_started.set()
+                response = client.post(
+                    "/api/organizations/assign-task/",
+                    {
+                        "service_request_id": self.request_record.pk,
+                        "volunteer_id": self.volunteer.pk,
+                        "title": "Race-safe assignment",
+                        "instructions": "Must not use a transferred volunteer",
+                    },
+                    format="json",
+                    secure=True,
+                )
+                results["assignment"] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"assignment worker: {exc!r}")
+            finally:
+                assignment_finished.set()
+                connections.close_all()
+
+        approval_thread = threading.Thread(
+            target=approve_new_organization,
+            daemon=True,
+        )
+        assignment_thread = threading.Thread(
+            target=assign_from_list_endpoint,
+            daemon=True,
+        )
+
+        with (
+            patch.object(VolunteerProfile, "save", new=pause_transfer_save),
+            patch("accounts.signals.send_verification_pin"),
+        ):
+            approval_thread.start()
+            try:
+                self.assertTrue(
+                    profile_save_paused.wait(timeout=10),
+                    "The approval flow did not reach the locked profile update.",
+                )
+
+                assignment_thread.start()
+                self.assertTrue(
+                    assignment_started.wait(timeout=10),
+                    "The assignment worker did not start.",
+                )
+
+                # Observe PostgreSQL itself to prove that the assignment query is
+                # waiting on the volunteer-profile row, rather than relying on
+                # timing or sleeps to infer lock behavior.
+                deadline = time.monotonic() + 8
+                assignment_waited_on_profile_lock = False
+                while time.monotonic() < deadline:
+                    if assignment_finished.is_set():
+                        break
+                    pid = worker_backend_pid.get("pid")
+                    if pid is not None:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                """
+                                SELECT wait_event_type, query
+                                FROM pg_stat_activity
+                                WHERE pid = %s
+                                """,
+                                [pid],
+                            )
+                            activity = cursor.fetchone()
+                        if (
+                            activity
+                            and activity[0] == "Lock"
+                            and "accounts_volunteerprofile" in activity[1].lower()
+                        ):
+                            assignment_waited_on_profile_lock = True
+                            break
+                    time.sleep(0.01)
+
+                self.assertTrue(
+                    assignment_waited_on_profile_lock,
+                    "List assignment did not wait for the in-flight volunteer transfer.",
+                )
+            finally:
+                release_profile_save.set()
+                approval_thread.join(timeout=20)
+                if assignment_thread.ident is not None:
+                    assignment_thread.join(timeout=20)
+
+        self.assertFalse(approval_thread.is_alive(), "Approval worker did not finish.")
+        self.assertFalse(
+            assignment_thread.is_alive(),
+            "Assignment worker did not finish.",
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(results["approval"][0], 200)
+        self.assertEqual(
+            results["assignment"][0],
+            404,
+            f"Transferred volunteer was unexpectedly assignable: {results['assignment'][1]}",
+        )
+
+        self.volunteer.refresh_from_db()
+        self.assertEqual(self.volunteer.organization, self.new_org)
+        self.assertFalse(self.volunteer.profile_completed)
+        self.assertIsNone(self.volunteer.qr_code)
+        self.assertFalse(
+            Task.objects.filter(
+                service_request_id=self.request_record,
+            ).exists()
+        )
+        self.assertEqual(
+            Notification.objects.filter(
+                user=self.volunteer_user,
+                notification_type="assigned",
+            ).count(),
+            0,
+        )
