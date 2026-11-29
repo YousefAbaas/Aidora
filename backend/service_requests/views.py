@@ -197,12 +197,35 @@ class TaskUpdateAPIView(APIView):
             return Response({"error": "Volunteer PIN verification is required"}, status=403)
 
         with transaction.atomic():
-            task = Task.objects.select_for_update().filter(
+            # Lock only the task row first. The volunteer profile is locked
+            # separately below, using the same Task -> VolunteerProfile order
+            # as the failed-task reassignment endpoint.
+            task = Task.objects.select_for_update(of=("self",)).filter(
                 id=id,
-                volunteer_id=volunteer,
+                volunteer_id_id=volunteer.pk,
                 service_request_id__organization_id=volunteer.organization_id,
             ).first()
             if task is None:
+                return Response({"error": "Task not found"}, status=404)
+
+            # The profile may have been transferred while this request waited
+            # for the task lock. Re-read it under a row lock before authorizing
+            # the state transition; never trust the pre-transaction instance.
+            locked_volunteer = VolunteerProfile.objects.select_for_update().filter(
+                pk=volunteer.pk,
+                user=request.user,
+            ).first()
+            if locked_volunteer is None:
+                return Response({"error": "Task not found"}, status=404)
+            if not locked_volunteer.profile_completed:
+                return Response(
+                    {"error": "Volunteer PIN verification is required"},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if (
+                locked_volunteer.organization_id is None
+                or locked_volunteer.organization_id != task.service_request_id.organization_id
+            ):
                 return Response({"error": "Task not found"}, status=404)
 
             if task.status != "pending":
