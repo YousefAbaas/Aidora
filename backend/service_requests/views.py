@@ -217,16 +217,16 @@ class TaskUpdateAPIView(APIView):
             ).first()
             if locked_volunteer is None:
                 return Response({"error": "Task not found"}, status=404)
-            if not locked_volunteer.profile_completed:
-                return Response(
-                    {"error": "Volunteer PIN verification is required"},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
             if (
                 locked_volunteer.organization_id is None
                 or locked_volunteer.organization_id != task.service_request_id.organization_id
             ):
                 return Response({"error": "Task not found"}, status=404)
+            if not locked_volunteer.profile_completed:
+                return Response(
+                    {"error": "Volunteer PIN verification is required"},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
             if task.status != "pending":
                 return Response(
