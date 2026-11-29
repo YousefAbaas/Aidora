@@ -145,12 +145,40 @@ class VolunteerApplicationDetailSerializer(serializers.ModelSerializer):
     def to_representation(self, instance):
         data = super().to_representation(instance)
 
-        # 🔹 flatten profile
-        profile = data.pop('profile', {})
+        # Flatten the profile and application metadata for the existing API shape.
+        profile = data.pop('profile', {}) or {}
         data.update(profile)
 
-        # 🔹 flatten meta
-        meta = data.pop('meta', {})
+        # A historical application remains visible to its original organization,
+        # but that organization must not receive the volunteer's current account
+        # or profile details after the profile is assigned to another tenant.
+        volunteer_profile = getattr(instance.user, "volunteer_profile", None)
+        if (
+            volunteer_profile is not None
+            and volunteer_profile.organization_id is not None
+            and volunteer_profile.organization_id != instance.organization_id
+        ):
+            data["full_name"] = None
+            data["email"] = None
+            for field in (
+                "profile_image",
+                "age",
+                "nationality",
+                "current_city",
+                "availability_shift",
+                "available_days",
+                "start_date",
+                "expected_duration",
+                "languages",
+                "education_level",
+                "previous_experience",
+                "phone_number",
+            ):
+                data[field] = None
+
+        # Emergency and why_volunteer are application-submission snapshots,
+        # not values read from the volunteer's current profile.
+        meta = data.pop('meta', {}) or {}
         data.update(meta)
 
         return data

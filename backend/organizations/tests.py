@@ -1254,6 +1254,87 @@ class OrganizationApplicationTenantIsolationTests(TestCase):
         )
 
 
+    def test_former_organization_sees_historical_application_without_current_profile_pii(self):
+        # Simulate the real approval signal's tenant reassignment: the original
+        # application remains owned by org A, while the live profile now belongs
+        # to org B and may contain updated contact/profile details.
+        self.volunteer_a.full_name = "Updated Tenant B Name"
+        self.volunteer_a.current_city = "Updated Private City"
+        self.volunteer_a.phone_number = "999999999"
+        self.volunteer_a.organization = self.org_b
+        self.volunteer_a.profile_completed = False
+        self.volunteer_a.save(
+            update_fields=[
+                "full_name",
+                "current_city",
+                "phone_number",
+                "organization",
+                "profile_completed",
+                "updated_at",
+            ]
+        )
+        self.volunteer_a_user.email = "updated-tenant-b@example.com"
+        self.volunteer_a_user.save(update_fields=["email"])
+
+        response = self.client.get("/api/organizations/applications/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["applications"]), 1)
+        application = response.data["applications"][0]
+        self.assertEqual(application["id"], self.application_a.id)
+
+        for field in (
+            "full_name",
+            "email",
+            "profile_image",
+            "age",
+            "nationality",
+            "current_city",
+            "availability_shift",
+            "available_days",
+            "start_date",
+            "expected_duration",
+            "languages",
+            "education_level",
+            "previous_experience",
+            "phone_number",
+        ):
+            self.assertIsNone(application[field], f"{field} leaked after transfer")
+
+        # These values were submitted with the original application and remain
+        # historical application data rather than the live volunteer profile.
+        self.assertEqual(application["Emergency"], "111111111")
+        self.assertEqual(application["why_volunteer"], "I want to help tenant A.")
+
+    def test_new_organization_can_view_profile_after_transfer(self):
+        receiving_application = VolunteerApplication.objects.create(
+            user=self.volunteer_a_user,
+            organization=self.org_b,
+            phone_number="333333333",
+            why_volunteer="I want to volunteer with organization B.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+        self.volunteer_a.organization = self.org_b
+        self.volunteer_a.profile_completed = False
+        self.volunteer_a.save(
+            update_fields=["organization", "profile_completed", "updated_at"]
+        )
+
+        self.client.force_authenticate(user=self.org_b_user)
+        response = self.client.get("/api/organizations/applications/")
+
+        self.assertEqual(response.status_code, 200)
+        application = next(
+            item for item in response.data["applications"]
+            if item["id"] == receiving_application.id
+        )
+        self.assertEqual(application["full_name"], "Tenant A Volunteer")
+        self.assertEqual(application["email"], self.volunteer_a_user.email)
+        self.assertEqual(application["current_city"], "City A")
+
+
 @override_settings(SECURE_SSL_REDIRECT=False)
 class ReassignTaskSerializationTests(TransactionTestCase):
     """Reassignment must serialize task state and current volunteer eligibility."""
