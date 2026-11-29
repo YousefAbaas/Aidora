@@ -75,3 +75,8 @@ The organization application list returns volunteer contact and profile fields, 
 ## Scope and limitations
 
 These tests cover organization-facing service-request endpoints and selected volunteer-to-refugee QR handover flows. They do not prove isolation for every model or endpoint in the application. Other tenant-sensitive areas—volunteer applications, organization services, uploaded files, notifications, and any future reporting/export endpoints—need their own access-control tests. They also do not replace a production security review or database-level tenant enforcement.
+
+
+## Volunteer task updates and organization transfer concurrency
+
+`TaskUpdateAPIView` must not authorize a status transition using a volunteer profile instance loaded before its transaction. It first locks the task row, then separately locks the volunteer profile and rechecks that the profile is still verified and belongs to the task's organization. The lock order is `Task -> VolunteerProfile`, matching the failed-task reassignment path. A transfer that commits while the update waits therefore causes the old-tenant update to return 404 without changing the task. `TaskUpdateVolunteerTransferRaceTests` exercises this ordering through the real organization-application approval endpoint and confirms the task remains pending after the volunteer is transferred. The PostgreSQL-only test observes the database lock wait through `pg_stat_activity`; it is skipped on databases without equivalent row-lock semantics.
