@@ -848,3 +848,326 @@ class OrganizationApplicationTenantIsolationTests(TestCase):
             self.volunteer_b.qr_code,
             "application-isolation-org-b-qr",
         )
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ReassignTaskSerializationTests(TransactionTestCase):
+    """Reassignment must serialize task state and current volunteer eligibility."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.org_a_user = User.objects.create_user(
+            username="reassign_race_org_a",
+            email="reassign-race-org-a@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.org_a = Organization.objects.create(
+            name="Reassign Race Organization A",
+            title="Reassign Race Organization A",
+            about="Original task organization",
+            user=self.org_a_user,
+        )
+        self.org_b_user = User.objects.create_user(
+            username="reassign_race_org_b",
+            email="reassign-race-org-b@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.org_b = Organization.objects.create(
+            name="Reassign Race Organization B",
+            title="Reassign Race Organization B",
+            about="Receiving organization",
+            user=self.org_b_user,
+        )
+
+        volunteer_user = User.objects.create_user(
+            username="reassign_race_volunteer",
+            email="reassign-race-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer_user = volunteer_user
+        self.volunteer = volunteer_user.volunteer_profile
+        self.volunteer.full_name = "Reassignment Race Volunteer"
+        self.volunteer.organization = self.org_a
+        self.volunteer.profile_completed = True
+        self.volunteer.verification_pin = "2468"
+        self.volunteer.qr_code = "reassign-race-volunteer-qr"
+        self.volunteer.save(
+            update_fields=[
+                "full_name",
+                "organization",
+                "profile_completed",
+                "verification_pin",
+                "qr_code",
+                "updated_at",
+            ]
+        )
+
+        refugee_user = User.objects.create_user(
+            username="reassign_race_refugee",
+            email="reassign-race-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+        )
+        service = Service.objects.create(
+            name="Reassign Race Service",
+            description="Task reassignment race fixture",
+            icon="food",
+            service_type="food",
+        )
+        request_record = ServiceRequest.objects.create(
+            refugee=refugee_user.refugee_profile,
+            service=service,
+            organization=self.org_a,
+            family_members=1,
+            description="Failed task used for reassignment tests",
+            location="Test location",
+            status="approved",
+        )
+        self.task = Task.objects.create(
+            service_request_id=request_record,
+            volunteer_id=self.volunteer,
+            title="Reassignment regression task",
+            instructions="Complete the assigned service request",
+            status="failed",
+            rejection_reason="Original volunteer could not complete the task",
+        )
+
+        self.transfer_application = VolunteerApplication.objects.create(
+            user=self.volunteer_user,
+            organization=self.org_b,
+            phone_number="123456789",
+            why_volunteer="I want to volunteer with organization B.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+
+        self.org_a_token = str(RefreshToken.for_user(self.org_a_user).access_token)
+        self.org_b_token = str(RefreshToken.for_user(self.org_b_user).access_token)
+
+    def _client(self, token):
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        return client
+
+    def _reassign(self, token):
+        return self._client(token).patch(
+            f"/api/organizations/tasks/{self.task.pk}/reassign/",
+            {},
+            format="json",
+            secure=True,
+        )
+
+    def test_failed_task_is_reopened_and_rejection_reason_is_cleared(self):
+        response = self._reassign(self.org_a_token)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["status"], "pending")
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "pending")
+        self.assertIsNone(self.task.rejection_reason)
+
+    def test_other_organization_cannot_reassign_task_by_guessing_its_id(self):
+        response = self._reassign(self.org_b_token)
+
+        self.assertEqual(response.status_code, 404)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "failed")
+        self.assertEqual(
+            self.task.rejection_reason,
+            "Original volunteer could not complete the task",
+        )
+
+    def test_two_simultaneous_reassignments_allow_only_one_transition(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("This row-lock race regression requires PostgreSQL.")
+
+        barrier = threading.Barrier(3)
+        results = []
+        errors = []
+
+        def reassign_worker():
+            connections.close_all()
+            try:
+                client = self._client(self.org_a_token)
+                barrier.wait(timeout=10)
+                response = client.patch(
+                    f"/api/organizations/tasks/{self.task.pk}/reassign/",
+                    {},
+                    format="json",
+                    secure=True,
+                )
+                results.append(response.status_code)
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                connections.close_all()
+
+        workers = [
+            threading.Thread(target=reassign_worker, daemon=True)
+            for _ in range(2)
+        ]
+        for worker in workers:
+            worker.start()
+
+        barrier.wait(timeout=10)
+        for worker in workers:
+            worker.join(timeout=20)
+
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [200, 400])
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "pending")
+        self.assertIsNone(self.task.rejection_reason)
+
+    def test_reassignment_waits_for_volunteer_transfer_then_rechecks_tenant(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("This row-lock race regression requires PostgreSQL.")
+
+        profile_save_paused = threading.Event()
+        release_profile_save = threading.Event()
+        reassign_started = threading.Event()
+        reassign_finished = threading.Event()
+        worker_backend_pid = {}
+        results = {}
+        errors = []
+
+        original_profile_save = VolunteerProfile.save
+
+        def pause_transfer_save(profile, *args, **kwargs):
+            if (
+                profile.pk == self.volunteer.pk
+                and profile.organization_id == self.org_b.pk
+                and not profile.profile_completed
+            ):
+                # The approval signal has already acquired select_for_update()
+                # on the volunteer profile before this save is reached.
+                profile_save_paused.set()
+                if not release_profile_save.wait(timeout=10):
+                    raise TimeoutError(
+                        "Timed out waiting to release volunteer profile row lock"
+                    )
+            return original_profile_save(profile, *args, **kwargs)
+
+        def approve_transfer():
+            connections.close_all()
+            try:
+                response = self._client(self.org_b_token).patch(
+                    f"/api/organizations/applications/{self.transfer_application.pk}/update-status/",
+                    {"status": "approved"},
+                    format="json",
+                    secure=True,
+                )
+                results["approval"] = response.status_code
+            except Exception as exc:
+                errors.append(f"approval worker: {exc!r}")
+            finally:
+                connections.close_all()
+
+        def reassign_from_old_tenant():
+            connections.close_all()
+            try:
+                db = connections["default"]
+                db.ensure_connection()
+                worker_backend_pid["pid"] = db.connection.get_backend_pid()
+                reassign_started.set()
+                response = self._client(self.org_a_token).patch(
+                    f"/api/organizations/tasks/{self.task.pk}/reassign/",
+                    {},
+                    format="json",
+                    secure=True,
+                )
+                results["reassignment"] = response.status_code
+            except Exception as exc:
+                errors.append(f"reassignment worker: {exc!r}")
+            finally:
+                reassign_finished.set()
+                connections.close_all()
+
+        approval_thread = threading.Thread(
+            target=approve_transfer,
+            daemon=True,
+        )
+        reassign_thread = threading.Thread(
+            target=reassign_from_old_tenant,
+            daemon=True,
+        )
+
+        with (
+            patch.object(VolunteerProfile, "save", new=pause_transfer_save),
+            patch("accounts.signals.send_verification_pin"),
+        ):
+            approval_thread.start()
+            try:
+                self.assertTrue(
+                    profile_save_paused.wait(timeout=10),
+                    "The transfer approval did not reach its locked profile update.",
+                )
+
+                reassign_thread.start()
+                self.assertTrue(
+                    reassign_started.wait(timeout=10),
+                    "The reassignment worker did not start.",
+                )
+
+                deadline = time.monotonic() + 8
+                waited_on_profile_lock = False
+                while time.monotonic() < deadline:
+                    if reassign_finished.is_set():
+                        break
+                    pid = worker_backend_pid.get("pid")
+                    if pid is not None:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                """
+                                SELECT wait_event_type, query
+                                FROM pg_stat_activity
+                                WHERE pid = %s
+                                """,
+                                [pid],
+                            )
+                            activity = cursor.fetchone()
+                        if (
+                            activity
+                            and activity[0] == "Lock"
+                            and "accounts_volunteerprofile" in activity[1].lower()
+                        ):
+                            waited_on_profile_lock = True
+                            break
+                    time.sleep(0.01)
+
+                self.assertTrue(
+                    waited_on_profile_lock,
+                    "Reassignment did not wait for the in-flight volunteer transfer.",
+                )
+            finally:
+                release_profile_save.set()
+                approval_thread.join(timeout=20)
+                if reassign_thread.ident is not None:
+                    reassign_thread.join(timeout=20)
+
+        self.assertFalse(approval_thread.is_alive())
+        self.assertFalse(reassign_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results["approval"], 200)
+        self.assertEqual(results["reassignment"], 404)
+
+        self.volunteer.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(self.volunteer.organization, self.org_b)
+        self.assertFalse(self.volunteer.profile_completed)
+        self.assertIsNone(self.volunteer.qr_code)
+        self.assertEqual(self.task.status, "failed")
+        self.assertEqual(
+            self.task.rejection_reason,
+            "Original volunteer could not complete the task",
+        )
