@@ -172,34 +172,53 @@ class TaskReportAPIView(APIView):
     permission_classes = [IsAuthenticated, IsRole]
     allowed_roles = ["organization"]
 
-    def get_object(self, request, pk):
-        try:
-            organization = request.user.organization
-        except Organization.DoesNotExist:
-            return get_object_or_404(Task.objects.none(), id=pk)
+    def _get_locked_report_task(self, request, pk):
+        organization = getattr(request.user, "organization", None)
+        if organization is None:
+            return None
 
-        queryset = Task.objects.filter(
-            service_request_id__organization=organization
+        # Use a consistent Task -> VolunteerProfile lock order. The transfer
+        # approval signal locks the profile row, so a report read/review waits
+        # for an in-flight transfer and then rechecks current tenant membership.
+        task = Task.objects.select_for_update(of=("self",)).filter(
+            id=pk,
+            service_request_id__organization_id=organization.pk,
         ).select_related(
-            'service_request_id',
-            'volunteer_id'
-        ).filter(
-            volunteer_id__profile_completed=True,
-        )
-        return get_object_or_404(queryset, id=pk)
+            "service_request_id",
+        ).first()
+        if task is None or task.volunteer_id_id is None:
+            return None
+
+        volunteer = VolunteerProfile.objects.select_for_update().filter(
+            pk=task.volunteer_id_id,
+            organization_id=organization.pk,
+            profile_completed=True,
+        ).first()
+        if volunteer is None:
+            return None
+
+        # Replace any pre-lock related instance with the current locked row;
+        # the serializer must not read profile fields from a stale join.
+        task.volunteer_id = volunteer
+        return task
 
     def get(self, request, pk):
-        task = self.get_object(request, pk)
+        with transaction.atomic():
+            task = self._get_locked_report_task(request, pk)
+            if task is None:
+                return Response({"error": "Task not found"}, status=404)
 
-        # 🔐 حماية
-        if task.status != 'completed' or task.service_request_id.status != 'completed':
-            return Response(
-                {"error": "Report not available until completion"},
-                status=403
-            )
+            if (
+                task.status != "completed"
+                or task.service_request_id.status != "completed"
+            ):
+                return Response(
+                    {"error": "Report not available until completion"},
+                    status=403,
+                )
 
-        serializer = TaskReportSerializer(task)
-        return Response(serializer.data)
+            serializer = TaskReportSerializer(task)
+            return Response(serializer.data)
 
     def patch(self, request, pk):
         points = request.data.get("points")
@@ -209,20 +228,8 @@ class TaskReportAPIView(APIView):
                 status=400,
             )
 
-        organization = getattr(request.user, "organization", None)
-        if organization is None:
-            return Response({"error": "Task not found"}, status=404)
-
         with transaction.atomic():
-            task = Task.objects.select_for_update(of=("self",)).filter(
-                id=pk,
-                service_request_id__organization=organization,
-            ).select_related(
-                "service_request_id",
-            ).filter(
-                volunteer_id__profile_completed=True,
-            ).first()
-
+            task = self._get_locked_report_task(request, pk)
             if task is None:
                 return Response({"error": "Task not found"}, status=404)
 
@@ -238,22 +245,15 @@ class TaskReportAPIView(APIView):
             if task.report_reviewed:
                 return Response({"error": "Already reviewed"}, status=400)
 
-            if task.volunteer_id_id is None:
-                return Response({"error": "No volunteer assigned"}, status=400)
-
-            volunteer = VolunteerProfile.objects.select_for_update().get(
-                pk=task.volunteer_id_id,
-                profile_completed=True,
-            )
-            task.volunteer_id = volunteer
+            volunteer = task.volunteer_id
             volunteer.points = points
             volunteer.save(update_fields=["points", "updated_at"])
 
             task.report_reviewed = True
             task.save(update_fields=["report_reviewed", "updated_at"])
 
-        serializer = TaskReportSerializer(task)
-        return Response(serializer.data)
+            serializer = TaskReportSerializer(task)
+            return Response(serializer.data)
 
     
 from .serializers import AssignTaskGetSerializer, AssignTaskResponseSerializer
