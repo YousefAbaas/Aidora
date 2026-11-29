@@ -202,7 +202,7 @@ class TaskUpdateAPIView(APIView):
             # as the failed-task reassignment endpoint.
             task = Task.objects.select_for_update(of=("self",)).filter(
                 id=id,
-                volunteer_id_id=volunteer.pk,
+                volunteer_id=volunteer.pk,
                 service_request_id__organization_id=volunteer.organization_id,
             ).first()
             if task is None:
