@@ -1,9 +1,17 @@
 import threading
+import time
+from unittest.mock import patch
 
 from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase, override_settings
 
-from accounts.models import Notification, RefugeeProfile, User
+from accounts.models import (
+    Notification,
+    RefugeeProfile,
+    User,
+    VolunteerApplication,
+    VolunteerProfile,
+)
 from organizations.models import Organization, Service
 
 from .models import ServiceRequest, Task
@@ -1165,3 +1173,265 @@ class ConcurrentOrganizationRequestActionTests(TransactionTestCase):
             ).count(),
             1,
         )
+
+
+@override_settings(SECURE_SSL_REDIRECT=False)
+class TaskUpdateVolunteerTransferRaceTests(TransactionTestCase):
+    """Task updates must revalidate volunteer membership after row-lock waits."""
+
+    reset_sequences = True
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.old_org_user = User.objects.create_user(
+            username="task_update_old_org",
+            email="task-update-old-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.old_org = Organization.objects.create(
+            name="Task Update Old Organization",
+            title="Task Update Old Organization",
+            about="Organization before transfer",
+            user=self.old_org_user,
+        )
+        self.new_org_user = User.objects.create_user(
+            username="task_update_new_org",
+            email="task-update-new-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.new_org = Organization.objects.create(
+            name="Task Update New Organization",
+            title="Task Update New Organization",
+            about="Organization receiving transfer",
+            user=self.new_org_user,
+        )
+
+        self.volunteer_user = User.objects.create_user(
+            username="task_update_volunteer",
+            email="task-update-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer = self.volunteer_user.volunteer_profile
+        self.volunteer.organization = self.old_org
+        self.volunteer.full_name = "Task Update Volunteer"
+        self.volunteer.profile_completed = True
+        self.volunteer.verification_pin = "4321"
+        self.volunteer.qr_code = "task-update-old-qr"
+        self.volunteer.save(
+            update_fields=[
+                "organization",
+                "full_name",
+                "profile_completed",
+                "verification_pin",
+                "qr_code",
+                "updated_at",
+            ]
+        )
+
+        refugee_user = User.objects.create_user(
+            username="task_update_refugee",
+            email="task-update-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+        )
+        service = Service.objects.create(
+            name="Task Update Race Service",
+            description="Concurrent task update and volunteer transfer",
+            icon="food",
+            service_type="food",
+        )
+        request_record = ServiceRequest.objects.create(
+            refugee=refugee_user.refugee_profile,
+            service=service,
+            organization=self.old_org,
+            family_members=1,
+            description="Task update racing with volunteer transfer",
+            location="Test location",
+            status="approved",
+        )
+        self.task = Task.objects.create(
+            service_request_id=request_record,
+            volunteer_id=self.volunteer,
+            title="Task update race regression",
+            instructions="Must not update after transfer",
+            status="pending",
+        )
+        self.application = VolunteerApplication.objects.create(
+            user=self.volunteer_user,
+            organization=self.new_org,
+            phone_number="123456789",
+            why_volunteer="I want to support the receiving organization.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+
+        self.old_org_token = str(
+            RefreshToken.for_user(self.old_org_user).access_token
+        )
+        self.new_org_token = str(
+            RefreshToken.for_user(self.new_org_user).access_token
+        )
+        self.task_update_url = (
+            f"/api/requests/volunteer/tasks/{self.task.pk}/update/"
+        )
+
+    def test_task_update_waits_for_transfer_then_rejects_old_tenant(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("This row-lock race regression requires PostgreSQL.")
+
+        profile_save_paused = threading.Event()
+        release_profile_save = threading.Event()
+        update_started = threading.Event()
+        update_finished = threading.Event()
+        worker_backend_pid = {}
+        results = {}
+        errors = []
+
+        original_profile_save = VolunteerProfile.save
+
+        def pause_transfer_save(profile, *args, **kwargs):
+            if (
+                profile.pk == self.volunteer.pk
+                and profile.organization_id == self.new_org.pk
+                and not profile.profile_completed
+            ):
+                # The approval signal has acquired the profile row lock.
+                profile_save_paused.set()
+                if not release_profile_save.wait(timeout=10):
+                    raise TimeoutError(
+                        "Timed out waiting to release volunteer profile row lock"
+                    )
+            return original_profile_save(profile, *args, **kwargs)
+
+        def approve_transfer():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.new_org_token}"
+                )
+                response = client.patch(
+                    f"/api/organizations/applications/{self.application.pk}/update-status/",
+                    {"status": "approved"},
+                    format="json",
+                    secure=True,
+                )
+                results["approval"] = response.status_code
+            except Exception as exc:
+                errors.append(f"approval worker: {exc!r}")
+            finally:
+                connections.close_all()
+
+        def update_task_from_old_tenant():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                db = connections["default"]
+                db.ensure_connection()
+                worker_backend_pid["pid"] = db.connection.get_backend_pid()
+
+                client = APIClient()
+                client.force_authenticate(user=self.volunteer_user)
+                update_started.set()
+                response = client.patch(
+                    self.task_update_url,
+                    {"status": "completed"},
+                    format="json",
+                    secure=True,
+                )
+                results["update"] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"task update worker: {exc!r}")
+            finally:
+                update_finished.set()
+                connections.close_all()
+
+        approval_thread = threading.Thread(
+            target=approve_transfer,
+            daemon=True,
+        )
+        update_thread = threading.Thread(
+            target=update_task_from_old_tenant,
+            daemon=True,
+        )
+
+        with (
+            patch.object(VolunteerProfile, "save", new=pause_transfer_save),
+            patch("accounts.signals.send_verification_pin"),
+        ):
+            approval_thread.start()
+            try:
+                self.assertTrue(
+                    profile_save_paused.wait(timeout=10),
+                    "Transfer approval did not reach its locked profile update.",
+                )
+
+                update_thread.start()
+                self.assertTrue(
+                    update_started.wait(timeout=10),
+                    "The task-update worker did not start.",
+                )
+
+                deadline = time.monotonic() + 8
+                waited_on_profile_lock = False
+                last_activity = None
+                while time.monotonic() < deadline:
+                    if update_finished.is_set():
+                        break
+                    pid = worker_backend_pid.get("pid")
+                    if pid is not None:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                """
+                                SELECT state, wait_event_type, wait_event, query
+                                FROM pg_stat_activity
+                                WHERE pid = %s
+                                """,
+                                [pid],
+                            )
+                            last_activity = cursor.fetchone()
+                        if (
+                            last_activity
+                            and last_activity[1] == "Lock"
+                            and "accounts_volunteerprofile" in last_activity[3].lower()
+                        ):
+                            waited_on_profile_lock = True
+                            break
+                    time.sleep(0.01)
+
+                self.assertTrue(
+                    waited_on_profile_lock,
+                    "Task update did not wait on volunteer profile lock; "
+                    f"finished={update_finished.is_set()}, results={results}, "
+                    f"errors={errors}, pid={worker_backend_pid.get('pid')}, "
+                    f"last_activity={last_activity!r}",
+                )
+            finally:
+                release_profile_save.set()
+                approval_thread.join(timeout=20)
+                if update_thread.ident is not None:
+                    update_thread.join(timeout=20)
+
+        self.assertFalse(approval_thread.is_alive())
+        self.assertFalse(update_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results["approval"], 200)
+        self.assertEqual(results["update"][0], 404)
+
+        self.volunteer.refresh_from_db()
+        self.task.refresh_from_db()
+        self.assertEqual(self.volunteer.organization, self.new_org)
+        self.assertFalse(self.volunteer.profile_completed)
+        self.assertIsNone(self.volunteer.qr_code)
+        self.assertEqual(self.task.status, "pending")
+        self.assertIsNone(self.task.rejection_reason)
