@@ -1,6 +1,6 @@
 import threading
 
-from django.db import close_old_connections, connection
+from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase, override_settings
 
 from accounts.models import Notification, RefugeeProfile, User
@@ -713,7 +713,7 @@ class ConcurrentQRScanTests(TransactionTestCase):
         errors = []
 
         def submit_scan():
-            close_old_connections()
+            connections.close_all()
             try:
                 from rest_framework.test import APIClient
 
@@ -732,7 +732,7 @@ class ConcurrentQRScanTests(TransactionTestCase):
             except Exception as exc:
                 errors.append(repr(exc))
             finally:
-                close_old_connections()
+                connections.close_all()
 
         workers = [
             threading.Thread(target=submit_scan, daemon=True)
@@ -780,6 +780,7 @@ class ConcurrentTaskTransitionTests(TransactionTestCase):
             email="concurrent-task-volunteer@example.com",
             password="TestPassword123!",
             role="volunteer",
+            is_verified=True,
         )
         refugee = User.objects.create_user(
             username="concurrent_task_refugee",
@@ -838,7 +839,7 @@ class ConcurrentTaskTransitionTests(TransactionTestCase):
         ]
 
         def submit_update(payload):
-            close_old_connections()
+            connections.close_all()
             try:
                 from rest_framework.test import APIClient
 
@@ -857,7 +858,7 @@ class ConcurrentTaskTransitionTests(TransactionTestCase):
             except Exception as exc:
                 errors.append(repr(exc))
             finally:
-                close_old_connections()
+                connections.close_all()
 
         workers = [
             threading.Thread(target=submit_update, args=(payload,), daemon=True)
@@ -911,6 +912,7 @@ class ConcurrentOrganizationRequestActionTests(TransactionTestCase):
             email="concurrent-org-owner@example.com",
             password="TestPassword123!",
             role="organization",
+            is_verified=True,
         )
         self.organization = Organization.objects.create(
             name="Concurrent Action Organization",
@@ -962,7 +964,7 @@ class ConcurrentOrganizationRequestActionTests(TransactionTestCase):
         errors = []
 
         def submit(name, method, url, payload, token):
-            close_old_connections()
+            connections.close_all()
             try:
                 from rest_framework.test import APIClient
 
@@ -983,7 +985,7 @@ class ConcurrentOrganizationRequestActionTests(TransactionTestCase):
             except Exception as exc:
                 errors.append(f"{name}: {exc!r}")
             finally:
-                close_old_connections()
+                connections.close_all()
 
         workers = [
             threading.Thread(
