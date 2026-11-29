@@ -3,7 +3,7 @@ name: Django CI
 on:
   workflow_dispatch:
   push:
-    branches: ["main"]
+    branches: ["main", "test/security-multi-tenant-regression"]
   pull_request:
     branches: ["main"]
 
