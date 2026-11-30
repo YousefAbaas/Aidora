@@ -466,7 +466,11 @@ class ScanQRAPIView(APIView):
 
             # Never allow a missing/NULL QR value to match a profile whose
             # QR has not been generated.
-            volunteer = VolunteerProfile.objects.filter(
+            # Keep the handover decision serialized with organization transfer.
+            # The approval signal locks this profile row while changing its tenant,
+            # verification state, and QR token. Lock order here is
+            # ServiceRequest -> VolunteerProfile.
+            volunteer = VolunteerProfile.objects.select_for_update().filter(
                 qr_code=qr_code,
                 qr_code__isnull=False,
                 organization_id=service_request.organization_id,
