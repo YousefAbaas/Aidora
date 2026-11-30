@@ -283,6 +283,274 @@ class ScanQRAuthorizationTests(TestCase):
         self.assertEqual(self.req.status, "approved")
 
 
+@override_settings(SECURE_SSL_REDIRECT=False)
+class ScanQRVolunteerTransferRaceTests(TransactionTestCase):
+    """QR handover must serialize with a volunteer's organization transfer."""
+
+    def setUp(self):
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        self.old_org_user = User.objects.create_user(
+            username="qr_transfer_old_org",
+            email="qr-transfer-old-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.old_org = Organization.objects.create(
+            name="QR Transfer Old Organization",
+            title="QR Transfer Old Organization",
+            about="Organization that originally assigned the volunteer",
+            user=self.old_org_user,
+        )
+        self.new_org_user = User.objects.create_user(
+            username="qr_transfer_new_org",
+            email="qr-transfer-new-org@example.com",
+            password="TestPassword123!",
+            role="organization",
+            is_verified=True,
+        )
+        self.new_org = Organization.objects.create(
+            name="QR Transfer New Organization",
+            title="QR Transfer New Organization",
+            about="Organization receiving the volunteer",
+            user=self.new_org_user,
+        )
+        self.refugee_user = User.objects.create_user(
+            username="qr_transfer_refugee",
+            email="qr-transfer-refugee@example.com",
+            password="TestPassword123!",
+            role="refugee",
+            is_verified=True,
+        )
+        service = Service.objects.create(
+            name="QR Transfer Service",
+            description="Handover race regression",
+            icon="food",
+            service_type="food",
+        )
+        self.request_record = ServiceRequest.objects.create(
+            refugee=self.refugee_user.refugee_profile,
+            service=service,
+            organization=self.old_org,
+            family_members=1,
+            description="Handover must not race with transfer",
+            location="Test location",
+            status="approved",
+        )
+        self.volunteer_user = User.objects.create_user(
+            username="qr_transfer_volunteer",
+            email="qr-transfer-volunteer@example.com",
+            password="TestPassword123!",
+            role="volunteer",
+        )
+        self.volunteer = self.volunteer_user.volunteer_profile
+        self.volunteer.organization = self.old_org
+        self.volunteer.full_name = "QR Transfer Volunteer"
+        self.volunteer.profile_completed = True
+        self.volunteer.verification_pin = "4321"
+        self.volunteer.qr_code = "qr-transfer-race-token"
+        self.volunteer.save(
+            update_fields=[
+                "organization",
+                "full_name",
+                "profile_completed",
+                "verification_pin",
+                "qr_code",
+                "updated_at",
+            ]
+        )
+        Task.objects.create(
+            service_request_id=self.request_record,
+            volunteer_id=self.volunteer,
+            title="Completed handover task",
+            instructions="Ready for refugee QR confirmation",
+            status="completed",
+        )
+        self.application = VolunteerApplication.objects.create(
+            user=self.volunteer_user,
+            organization=self.new_org,
+            phone_number="123456789",
+            why_volunteer="I want to support the receiving organization.",
+            i_commit=True,
+            i_agree_terms=True,
+            status="pending",
+        )
+        self.refugee_token = str(
+            RefreshToken.for_user(self.refugee_user).access_token
+        )
+        self.new_org_token = str(
+            RefreshToken.for_user(self.new_org_user).access_token
+        )
+        self.scan_url = (
+            f"/api/requests/{self.request_record.pk}/scan-qr/"
+        )
+
+    def test_qr_handover_waits_for_transfer_then_rejects_old_qr(self):
+        if connection.vendor != "postgresql":
+            self.skipTest(
+                "This row-lock race regression requires PostgreSQL."
+            )
+
+        profile_save_paused = threading.Event()
+        release_profile_save = threading.Event()
+        scan_started = threading.Event()
+        scan_finished = threading.Event()
+        worker_backend_pid = {}
+        results = {}
+        errors = []
+
+        original_profile_save = VolunteerProfile.save
+
+        def pause_transfer_save(profile, *args, **kwargs):
+            if (
+                profile.pk == self.volunteer.pk
+                and profile.organization_id == self.new_org.pk
+                and not profile.profile_completed
+            ):
+                # The approval signal has already acquired select_for_update()
+                # on this profile row before it calls save().
+                profile_save_paused.set()
+                if not release_profile_save.wait(timeout=10):
+                    raise TimeoutError(
+                        "Timed out waiting to release volunteer profile lock"
+                    )
+            return original_profile_save(profile, *args, **kwargs)
+
+        def approve_receiving_organization():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.new_org_token}"
+                )
+                response = client.patch(
+                    f"/api/organizations/applications/{self.application.pk}/update-status/",
+                    {"status": "approved"},
+                    format="json",
+                    secure=True,
+                )
+                results["approval"] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"approval worker: {exc!r}")
+            finally:
+                connections.close_all()
+
+        def scan_old_organization_handover():
+            connections.close_all()
+            try:
+                from rest_framework.test import APIClient
+
+                db = connections["default"]
+                db.ensure_connection()
+                worker_backend_pid["pid"] = db.connection.get_backend_pid()
+
+                client = APIClient()
+                client.credentials(
+                    HTTP_AUTHORIZATION=f"Bearer {self.refugee_token}"
+                )
+                scan_started.set()
+                response = client.post(
+                    self.scan_url,
+                    {"qr_code": "qr-transfer-race-token"},
+                    format="json",
+                    secure=True,
+                )
+                results["scan"] = (response.status_code, response.data)
+            except Exception as exc:
+                errors.append(f"scan worker: {exc!r}")
+            finally:
+                scan_finished.set()
+                connections.close_all()
+
+        approval_thread = threading.Thread(
+            target=approve_receiving_organization,
+            daemon=True,
+        )
+        scan_thread = threading.Thread(
+            target=scan_old_organization_handover,
+            daemon=True,
+        )
+
+        with (
+            patch.object(VolunteerProfile, "save", new=pause_transfer_save),
+            patch("accounts.signals.send_verification_pin"),
+        ):
+            approval_thread.start()
+            try:
+                self.assertTrue(
+                    profile_save_paused.wait(timeout=10),
+                    "The transfer approval did not reach the locked profile update.",
+                )
+
+                scan_thread.start()
+                self.assertTrue(
+                    scan_started.wait(timeout=10),
+                    "The QR scan worker did not start.",
+                )
+
+                # Prove the QR endpoint is waiting on the same profile row lock
+                # held by the real application-approval signal.
+                deadline = time.monotonic() + 8
+                scan_waited_on_profile_lock = False
+                while time.monotonic() < deadline:
+                    if scan_finished.is_set():
+                        break
+                    pid = worker_backend_pid.get("pid")
+                    if pid is not None:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                """
+                                SELECT wait_event_type, query
+                                FROM pg_stat_activity
+                                WHERE pid = %s
+                                """,
+                                [pid],
+                            )
+                            activity = cursor.fetchone()
+                        if (
+                            activity
+                            and activity[0] == "Lock"
+                            and "accounts_volunteerprofile" in activity[1].lower()
+                        ):
+                            scan_waited_on_profile_lock = True
+                            break
+                    time.sleep(0.01)
+
+                self.assertTrue(
+                    scan_waited_on_profile_lock,
+                    "QR handover did not wait for the in-flight volunteer transfer.",
+                )
+            finally:
+                release_profile_save.set()
+                approval_thread.join(timeout=20)
+                if scan_thread.ident is not None:
+                    scan_thread.join(timeout=20)
+
+        self.assertFalse(
+            approval_thread.is_alive(),
+            "Transfer approval worker did not finish.",
+        )
+        self.assertFalse(scan_thread.is_alive(), "QR scan worker did not finish.")
+        self.assertEqual(errors, [])
+        self.assertEqual(results["approval"][0], 200)
+        self.assertEqual(results["scan"][0], 400)
+        self.assertEqual(
+            results["scan"][1].get("error"),
+            "Invalid QR code for this request.",
+        )
+
+        self.request_record.refresh_from_db()
+        self.volunteer.refresh_from_db()
+        self.assertEqual(self.request_record.status, "approved")
+        self.assertIsNone(self.request_record.received_at)
+        self.assertEqual(self.volunteer.organization, self.new_org)
+        self.assertFalse(self.volunteer.profile_completed)
+        self.assertIsNone(self.volunteer.qr_code)
+
+
 
 @override_settings(SECURE_SSL_REDIRECT=False)
 class RefugeeRequestDetailAuthorizationTests(TestCase):
