@@ -16,7 +16,7 @@ import 'auth_storage.dart';
 /// This class:
 ///  1. Decodes the JWT exp to know exactly when the access token expires
 ///  2. Proactively refreshes when < 120s remain (prevents mid-request expiry)
-///  3. On 401/403: force-refresh immediately and retry
+///  3. On 401 Unauthorized: force-refresh immediately and retry
 ///  4. Deduplicates concurrent refresh calls (only one HTTP request at a time)
 ///  5. Persists both tokens after rotation; clears storage on invalid responses
 ///  6. On total session expiry (refresh also expired): clears storage
@@ -64,9 +64,9 @@ class TokenManager {
     return AuthStorage.getAccessToken();
   }
 
-  /// Force-refresh immediately (called after 401 or 403 response).
+  /// Force-refresh immediately after an HTTP 401 Unauthorized response.
   Future<bool> forceRefresh() {
-    debugPrint('ðŸ”„ Force-refresh triggered by 401/403');
+    debugPrint('ðŸ”„ Force-refresh triggered by HTTP 401');
     return _dedupedRefresh();
   }
 
