@@ -210,7 +210,13 @@ class ApiService implements ApiClient {
     }
   }
 
-  bool _needsRefresh(int code) => code == 401 || code == 403;
+  /// Only an authentication failure may trigger refresh-token rotation.
+  /// HTTP 403 means the authenticated user lacks permission; refreshing the
+  /// same credentials cannot grant access and must not log the user out.
+  @visibleForTesting
+  bool shouldRefreshForStatusCode(int code) => code == 401;
+
+  bool _needsRefresh(int code) => shouldRefreshForStatusCode(code);
 
   void _expiredSession() {
     unawaited(
@@ -307,7 +313,7 @@ class ApiService implements ApiClient {
     return {
           400: 'Invalid data.',
           401: 'Session expired. Please log in again.',
-          403: 'Session expired. Please log in again.',
+          403: 'Access denied. You do not have permission to perform this action.',
           404: 'Not found.',
           405: 'Method not allowed.',
           500: 'Server error. Try again later.',
