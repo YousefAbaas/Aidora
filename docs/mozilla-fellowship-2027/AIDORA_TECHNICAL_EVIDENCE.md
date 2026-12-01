@@ -79,7 +79,7 @@ The workflow configuration:
 
 **Evidence boundary:** The workflow YAML files and related commits establish that the automation has been implemented in the repository. They do not, by themselves, prove the result of the latest GitHub Actions run. Before submission, add links or screenshots of recent successful runs if available.
 
-**Release-permission hardening proposed in [PR #12](https://github.com/YousefAbaas/Aidora/pull/12):** the updated workflow separates ordinary Flutter analysis/tests from the release job. The release job, Google Cloud OIDC permission, Android signing secrets, and Firebase App Distribution are gated to a successful push on `main`; pull-request validation runs tests only. This workflow change is still on the open PR branch and is **not yet in `main`**. An older PR run started before this change and continues under the previous workflow version; do not treat that older run as evidence that the new gate has taken effect.
+**Release-permission hardening proposed in [PR #12](https://github.com/YousefAbaas/Aidora/pull/12):** the updated workflow separates ordinary Flutter analysis/tests from the release job. The release job, Google Cloud OIDC permission, Android signing secrets, and Firebase App Distribution are gated to a successful push on `main`; pull-request validation runs tests only. This workflow change is still on the open PR branch and is **not yet in `main`**. An older PR run, [46702058483](https://github.com/YousefAbaas/Aidora/actions/runs/46702058483), started before the gate was added and completed under the previous workflow: its logs show Google Cloud authentication, release APK construction, Firebase App Distribution upload, and artifact upload. This was an actual distribution from the old PR workflow, not merely a running job. The reviewed logs showed no evidence of credential exfiltration, but the event confirms that release credentials and distribution were available to PR validation before the proposed separation.
 
 ## 5. Verified GitHub Actions results
 
@@ -90,7 +90,7 @@ The latest runs found on the repository's `main` branch during this review were 
 
 These links provide direct evidence that the configured pipelines have run successfully on `main`. They do not mean that the Mozilla preparation branch has been run through CI, and they do not establish real-world beneficiary use of Aidora.
 
-### Additional verified pull-request CI — 24 November 2026
+### Additional verified pull-request CI — 24 November to 1 December 2026
 
 The following workflow runs completed successfully on the pull-request head commits. Each corresponding PR has since been merged into `main`:
 
@@ -99,6 +99,12 @@ The following workflow runs completed successfully on the pull-request head comm
 - **Ed25519 synthetic approval evidence, PR #9:** [Synthetic Community Policy API CI — run 68](https://github.com/YousefAbaas/Aidora/actions/runs/45272014135), [Django CI — run 83](https://github.com/YousefAbaas/Aidora/actions/runs/45272014009), and [Flutter CI — run 100](https://github.com/YousefAbaas/Aidora/actions/runs/45272013841), all successful on commit [ad29deb](https://github.com/YousefAbaas/Aidora/commit/ad29deb9c6f9459bd8050c858e58b84527bdd210). Merge commit: [af98656](https://github.com/YousefAbaas/Aidora/commit/af986565c59c3791af0740f42e2635bda0109615).
 
 These results verify the tested PR-head changes. They are not a claim that an independent security audit was completed or that a production deployment is secure.
+
+
+
+### Flutter release-gate validation — 1 December 2026
+
+The updated workflow in PR #12 was exercised on PR head `59761e4b956ab85131d2fa2c32e15873ce10f38d` by [Flutter CI run 46702380982](https://github.com/YousefAbaas/Aidora/actions/runs/46702380982). The `analyze-and-test` job completed successfully and the `release` job was **skipped**, as expected for a pull-request event. The workflow file places `id-token: write` only on the release job and gates that job to a push on `refs/heads/main`. This verifies the proposed PR-path behavior on that tested commit; it does not prove that the change is active on `main`, nor does it test the trusted-main release path.
 
 ## 6. Security and engineering judgement
 
