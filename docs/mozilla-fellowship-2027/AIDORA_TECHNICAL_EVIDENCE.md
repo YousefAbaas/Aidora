@@ -100,7 +100,7 @@ These results verify the tested PR-head changes. They are not a claim that an in
 
 ## 6. Security and engineering judgement
 
-The 23 November 2026 internal review identified concrete backend and mobile security gaps. PR #1 and PR #3 subsequently merged remediations for QR authentication/ownership, secure-by-default API permissions, stronger OTP/QR randomness, account-enumeration behavior, production network configuration, and token logging. Further mobile credential-storage and backend authorization work is proposed in open PRs #13 and #14; see section 6.2. The commit history also records removal of a production database dump and rules to ignore database backups, but removal from the working tree did not erase the file from Git history.
+The 23 November 2026 internal review identified concrete backend and mobile security gaps. PR #1 and PR #3 subsequently merged remediations for QR authentication/ownership, secure-by-default API permissions, stronger OTP/QR randomness, account-enumeration behavior, production network configuration, and token logging. Further mobile credential-storage, 401-only session-refresh, and backend authorization work is under review in open PRs #13–#18; see section 6.2. These changes are not part of `main` unless and until merged. The commit history also records removal of a production database dump and rules to ignore database backups, but removal from the working tree did not erase the file from Git history.
 
 These are evidence of security-conscious engineering practices. They should not be described as an independent penetration test, formal security certification, or comprehensive privacy audit.
 
@@ -123,25 +123,35 @@ These are evidence of security-conscious engineering practices. They should not 
 | Android/mobile network and logging | PR #3 merged in [490b53b](https://github.com/YousefAbaas/Aidora/commit/490b53ba2ca3737d2f077356dc7ba5601ccd15fb). Release cleartext traffic is disabled; development allowances are isolated to debug configuration; token-bearing refresh response bodies are no longer printed, and response previews are debug-only. [Django CI](https://github.com/YousefAbaas/Aidora/actions/runs/45073134286) and [Flutter CI](https://github.com/YousefAbaas/Aidora/actions/runs/45073134396) passed on the PR head. |
 | Synthetic policy API approval verification | PR #9 merged in [af98656](https://github.com/YousefAbaas/Aidora/commit/af986565c59c3791af0740f42e2635bda0109615). The API verifies Ed25519-signed synthetic evidence with configured public keys; the private signing helper is kept separate from API verification. [API CI](https://github.com/YousefAbaas/Aidora/actions/runs/45272014135), [Django CI](https://github.com/YousefAbaas/Aidora/actions/runs/45272014009), and [Flutter CI](https://github.com/YousefAbaas/Aidora/actions/runs/45272013841) passed on the PR head. |
 
-### 6.2 Pending security pull requests — status verified 25 November 2026
+### 6.2 Open security and regression-test pull requests — status verified 1 December 2026
 
-The following remediation work is validated by CI on its current pull-request head, but neither PR is merged into `main`:
+The following work remains on open pull-request branches and is **not merged into `main`**. CI success is evidence about the tested commit only; it is not a security audit or proof of deployment.
 
-- **Platform-backed mobile token storage — [PR #13](https://github.com/YousefAbaas/Aidora/pull/13):** moves access/refresh tokens to Android Keystore-backed secure storage and iOS Keychain, adds guarded migration from legacy plaintext storage, and handles refresh-token rotation as a pair. The latest head is `52be870bb41bf3ea3d2b30044ba5699b78dcf8d1`. [Flutter CI run 126](https://github.com/YousefAbaas/Aidora/actions/runs/45557920006) and [Django CI run 109](https://github.com/YousefAbaas/Aidora/actions/runs/45557919689) both completed successfully on that head. A security review comment was added on 25 November: `ApiService` currently treats HTTP 403 as refreshable, which can retry a permission-denied request and then clear a valid local session. Restrict refresh/session expiry to 401 (or a verified token-expiry response) and add a regression test before merge. PR #13 remains open and unmerged; do not describe these changes as part of `main` until merged.
-- **Backend tenant isolation and verified-account enforcement — [PR #14](https://github.com/YousefAbaas/Aidora/pull/14):** adds broader organization/refugee ownership checks, verified-account requirements for JWT issuance and protected requests, stronger OTP/PIN controls, and safer task/QR authorization transitions. The latest head is `7d262fa80b084bcece1fc982a759cdb16220ab17`. [Django CI run 227](https://github.com/YousefAbaas/Aidora/actions/runs/45596575688) and [Flutter CI run 205](https://github.com/YousefAbaas/Aidora/actions/runs/45596575672) both completed successfully on that head. PR #14 remains a Draft and is not merged; passing CI is not a substitute for review or an independent security audit.
+- **Platform-backed mobile token storage — [PR #13](https://github.com/YousefAbaas/Aidora/pull/13):** moves access/refresh tokens to Android Keystore-backed secure storage and iOS Keychain, adds guarded migration from legacy plaintext storage, and handles refresh-token rotation as a pair. Current head: `43c62587ed336db0ed8dd13a9fceeb72950e4cb5`. [Django CI run 233](https://github.com/YousefAbaas/Aidora/actions/runs/46196453588) and [Flutter CI run 211](https://github.com/YousefAbaas/Aidora/actions/runs/46196453614) both completed successfully on that exact head. PR #13 remains open and unmerged.
+
+- **Backend tenant isolation and verified-account enforcement — [PR #14](https://github.com/YousefAbaas/Aidora/pull/14):** adds organization/refugee ownership checks, verified-account requirements for JWT issuance and protected requests, stronger OTP/PIN controls, and safer task/QR authorization transitions. Current head: `7d262fa80b084bcece1fc982a759cdb16220ab17`. [Django CI run 227](https://github.com/YousefAbaas/Aidora/actions/runs/45596575688) and [Flutter CI run 205](https://github.com/YousefAbaas/Aidora/actions/runs/45596575672) both completed successfully on that exact head. PR #14 remains a Draft and is not merged.
+
+- **Do not refresh a valid session after HTTP 403 — [PR #15](https://github.com/YousefAbaas/Aidora/pull/15):** limits forced token refresh to HTTP 401; HTTP 403 is treated as an authorization denial and must not trigger refresh or clear a valid local session. The branch was synchronized with the current PR #13 workflow commit using a two-parent merge commit, `04925336ae2ab4408f57c9689522b53773ca321b`. [Stacked Flutter Unit Tests — run 1](https://github.com/YousefAbaas/Aidora/actions/runs/46701890360) was in progress when this document was updated; no success claim is made until the run completes. PR #15 remains a Draft and is not merged. Its current unit tests exercise the status-code policy; an end-to-end request/refresh regression test remains a useful strengthening step.
+
+- **Tenant-isolation regression coverage — [PR #16](https://github.com/YousefAbaas/Aidora/pull/16):** adds tests for organization-level isolation. CI run [46248324350](https://github.com/YousefAbaas/Aidora/actions/runs/46248324350) completed successfully on head `58ccc246e31bb80cf532d28812b82e0051021021`. The PR remains open and Draft.
+
+- **Task-assignment/volunteer-transfer race protection — [PR #17](https://github.com/YousefAbaas/Aidora/pull/17):** serializes assignment with volunteer transfers. CI run [46249795192](https://github.com/YousefAbaas/Aidora/actions/runs/46249795192) completed successfully on head `32849fff6402bf348f50c9729ddef753af6c7fea`. The PR remains open and Draft.
+
+- **Volunteer-application tenant-isolation regression coverage — [PR #18](https://github.com/YousefAbaas/Aidora/pull/18):** adds tests for cross-organization application isolation. CI run [46250018461](https://github.com/YousefAbaas/Aidora/actions/runs/46250018461) completed successfully on head `a93c023e36e67301a47220172312e995d5601f99`. The PR remains open and Draft.
+
+The PRs #16–#18 are stacked on PR #14 and one another. Their passing checks do not mean that their proposed changes are already available in `main`; review and merge order must respect those branch dependencies.
 
 **Residual issues — do not describe these as resolved:**
 
 1. The production database export remains in Git history. No history rewrite, credential rotation, or repository-wide historical secret audit is recorded here.
 2. The old signing-related strings have not been classified as genuine or placeholder values. If any were genuine, revoke/rotate them and assess any associated exposure.
-3. PR #13 proposes platform-backed token storage, but it is still open and unmerged. Do not claim the migration is already present in `main`.
-4. PR #14 contains further backend authorization and account-verification hardening, but it remains a Draft and unmerged. Do not claim those changes are already present in `main`.
+3. PRs #13–#18 remain open and unmerged. Do not describe their secure-storage, refresh-policy, tenant-isolation, or transfer-race changes as part of `main`.
+4. PR #15 currently has policy-level unit tests; end-to-end proof that a 403 does not invoke token refresh or clear secure storage should be added before treating the behavior as fully regression-tested.
 5. The work and CI results documented here are engineering evidence, not an independent penetration test, privacy assessment, or security certification.
 
 The issuer-governance and SQLite registry proposals are separate documentation-only drafts in [PR #10](https://github.com/YousefAbaas/Aidora/pull/10) and [PR #11](https://github.com/YousefAbaas/Aidora/pull/11). They are not merged or implemented. Their unresolved authority, recovery, lifecycle, and transaction questions must be reviewed with the accountable host and affected communities before any runtime implementation.
 
 This review was assisted by an AI tool. It is an internal engineering review, not an independent audit.
-
 
 ## 7. What this evidence does — and does not — establish
 
