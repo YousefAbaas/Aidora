@@ -8,11 +8,52 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   analyze-and-test:
     runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.0'
+          channel: 'stable'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run unit tests
+        run: flutter test test/unit
+
+      - name: Run widget tests
+        run: flutter test test/widget
+
+      - name: Run integration tests
+        run: flutter test test/integration
+
+  release:
+    # Release credentials and Firebase distribution are only available to a
+    # trusted push on main, never to pull-request validation.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: analyze-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
 
     steps:
       - name: Checkout repository
@@ -41,18 +82,6 @@ jobs:
 
       - name: Install dependencies
         run: flutter pub get
-
-      - name: Analyze
-        run: flutter analyze
-
-      - name: Run unit tests
-        run: flutter test test/unit
-
-      - name: Run widget tests
-        run: flutter test test/widget
-
-      - name: Run integration tests
-        run: flutter test test/integration
 
       - name: Restore Android signing keystore
         shell: bash
