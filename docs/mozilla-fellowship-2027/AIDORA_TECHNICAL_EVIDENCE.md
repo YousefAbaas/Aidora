@@ -79,6 +79,8 @@ The workflow configuration:
 
 **Evidence boundary:** The workflow YAML files and related commits establish that the automation has been implemented in the repository. They do not, by themselves, prove the result of the latest GitHub Actions run. Before submission, add links or screenshots of recent successful runs if available.
 
+**Release-permission hardening proposed in [PR #12](https://github.com/YousefAbaas/Aidora/pull/12):** the updated workflow separates ordinary Flutter analysis/tests from the release job. The release job, Google Cloud OIDC permission, Android signing secrets, and Firebase App Distribution are gated to a successful push on `main`; pull-request validation runs tests only. This workflow change is still on the open PR branch and is **not yet in `main`**. An older PR run started before this change and continues under the previous workflow version; do not treat that older run as evidence that the new gate has taken effect.
+
 ## 5. Verified GitHub Actions results
 
 The latest runs found on the repository's `main` branch during this review were completed successfully on **15 November 2026**:
