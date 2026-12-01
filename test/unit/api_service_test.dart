@@ -60,7 +60,7 @@ void main() {
       }
     });
 
-    test('a real authenticated 403 response preserves the session', () async {
+    test('an authenticated 403 response preserves a valid session', () async {
       SharedPreferences.setMockInitialValues({});
       AuthStorage.setTokenStoreForTesting(_MemoryTokenStore());
       await AuthStorage.init();
