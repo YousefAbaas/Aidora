@@ -40,7 +40,11 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('HTTP authentication status handling', () {
-    final api = ApiService.instance;
+    late ApiService api;
+
+    setUp(() {
+      api = ApiService.instance;
+    });
 
     test('refreshes only when the server returns 401 Unauthorized', () {
       expect(api.shouldRefreshForStatusCode(401), isTrue);
