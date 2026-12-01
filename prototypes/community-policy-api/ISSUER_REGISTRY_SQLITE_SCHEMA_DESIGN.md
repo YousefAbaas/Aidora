@@ -3,7 +3,7 @@
 **Status:** proposed logical/physical schema design; documentation only.  
 **Scope:** isolated synthetic community-policy API prototype.  
 **Depends on:** `ISSUER_GOVERNANCE_DESIGN.md`, `ISSUER_REGISTRY_THREAT_MODEL.md`, `ISSUER_REGISTRY_DATA_MODEL.md`, and `ISSUER_REGISTRY_SECURITY_INVARIANTS.md`.  
-**Last updated:** 2026-11-24.
+**Last updated:** 2026-12-01.
 
 ## 1. Purpose and non-goals
 
@@ -65,6 +65,7 @@ The design separates stable record identity from immutable versions.
 | `issuer_keys` | Stable key ID and issuer binding | Insert once; key ID never reused |
 | `issuer_key_versions` | Versioned public-key metadata and lifecycle state | Insert new versions; activated key material immutable |
 | `administrative_approvals` | Approval of an exact proposed change | Insert/update only while pending under a controlled workflow; terminal decision immutable |
+| `approval_consumptions` | Records the protected operation that consumes a single-use approval | Insert once; append-only, with uniqueness preventing a second consumption |
 | `transition_events` | Append-only state-transition history | Insert only |
 | `registry_snapshots` | Signed, versioned registry snapshot envelope | Insert only |
 | `snapshot_issuer_versions` | Issuer versions included in a snapshot | Insert only |
@@ -175,6 +176,7 @@ CREATE TABLE issuer_key_versions (
        'COMPROMISED','REVOKED','EXPIRED','RETIRED')),
     registered_at TEXT,
     activated_at TEXT,
+    effective_from TEXT,
     effective_until TEXT,
     created_at TEXT NOT NULL,
     created_by TEXT NOT NULL,
@@ -636,3 +638,34 @@ These observations validate only the listed SQL expression/type semantics. They 
 The design remains **Draft and not migration-ready**. The core architecture is broadly consistent with the governance, threat, data-model, and invariant documents, but the gaps in 12.2 must be resolved in a consolidated schema proposal and mapped to executable synthetic tests before migrations are authored.
 
 No runtime behavior, real trust authority, or production integration is approved by this review.
+
+
+## 13. Consolidated approval and key-lifecycle clarifications
+
+This section closes documentation-inventory gaps identified in the second-pass review. It does not select real-world governance policy or authorize implementation.
+
+### 13.1 Approval consumption is part of the proposed table inventory
+
+The `approval_consumptions` table shown in Section 11.3 is part of the proposed schema inventory, not an optional undocumented add-on. Its primary key on `approval_id` expresses one successful consumption per approval. The protected state change, its transition event, and the consumption row must be committed in one SQLite transaction; any failure must roll back all three.
+
+Before implementation, the operation policy must classify each approval type as single-use or explicitly reusable. Reusable approvals require a separately specified bounded-cardinality model and cannot bypass request-digest, target, action, version, expiry, or revocation checks. The default synthetic security profile should exercise single-use approvals.
+
+A consumed approval must be checked against the operation event in the same transaction: target type, target ID, requested action, canonical request digest, and exact target version must all match. A foreign key to an event ID alone is not sufficient. Because the current `transition_events` type constraint excludes `REGISTRY_CONFIG` while approvals include it, the first implementation slice must either restrict consumption to ISSUER/MANDATE/KEY operations or introduce a separately modeled and authorized registry-configuration event. It must not silently treat a configuration approval as a normal issuer transition.
+
+### 13.2 Key validity has an explicit start field
+
+The illustrative `issuer_key_versions` shape now includes `effective_from` separately from `registered_at` and `activated_at`. These timestamps describe different events and must not be treated as interchangeable. The final policy must define whether activation is a prerequisite for the effective start, whether future-dated activation is allowed, and the interval boundary convention.
+
+Before a key version can be ACTIVE or used to verify evidence, the domain layer must validate its effective interval and ensure it is bounded by the issuer's recognized interval and any applicable mandate/key scope. A key must not remain usable after its parent issuer or mandate becomes inactive, suspended, revoked, or expired at the verifier's defined decision point.
+
+### 13.3 Approval independence uses authenticated principal identities
+
+The SQL examples' requester-versus-reviewer and requester-versus-approver checks are only partial defense. The operation policy must specify when requester, reviewer, and approver must be distinct. Where three-way separation is required, compare stable authenticated principal identifiers and reject requester = reviewer, requester = approver, and reviewer = approver. Do not compare display names, email labels, or caller-supplied role strings as identity proof.
+
+No single registrar, operator, key custodian, issuer, or registry signer should be able to create and approve their own authority, alter the registry trust anchor, and independently validate the resulting snapshot. The authority model must allocate proposal, review, approval, signing, verification, and appeal/oversight across independently accountable roles, with documented conflict handling. Emergency suspension may be narrowly delegated for speed, but must be auditable, bounded, and subject to independent retrospective review. The affected community/governance body and accountable host—not the software developer or registry operator—must define the legitimate mandate and challenge process.
+
+### 13.4 Immutable-history and recovery boundary
+
+The consumption record, transition event, approval terminal decision, and referenced target version must remain mutually consistent after commit. Ordinary application access must not update or delete a consumption row. Administrative recovery must not rewrite history in place; it must create a separately authorized, auditable recovery event and reconcile against the independent checkpoint. Triggers and uniqueness constraints are defense in depth and do not protect against a privileged operator replacing the SQLite file.
+
+The design remains documentation-only, synthetic-only, and not migration-ready. These clarifications are requirements for a future consolidated design and test plan, not evidence that any of the controls currently exist.
