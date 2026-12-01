@@ -603,9 +603,9 @@ The six cross-document findings raised in the PR #10 review are represented as u
 
 ### 12.2 Remaining design gaps to resolve before migration DDL
 
-1. **Approval-consumption inventory and target coverage.** Section 11.3 proposes `approval_consumptions`, but it is not yet included in the table inventory in Section 3. Add it to the inventory before a migration proposal. Also decide whether it applies only to state-transition approvals or to all protected administrative operations. The current `transition_events` supports only ISSUER/MANDATE/KEY, while approvals also permit `REGISTRY_CONFIG`; either model registry-configuration events explicitly or constrain which approval classes can be consumed through this table. The service must verify that the consumed approval's target, action, request digest, and target version match the referenced operation event.
+1. **Approval-consumption inventory and target coverage — inventory gap closed; operation coverage remains open.** Section 13.1 confirms `approval_consumptions` in the Section 3 inventory and binds its consumption to the exact operation event. Before implementation, the first operation slice must either restrict consumption to ISSUER/MANDATE/KEY or separately model and authorize `REGISTRY_CONFIG` events. The service must verify target type/ID, action, request digest, and target version in the same transaction. The documentation gap is closed; the operation-class decision remains an implementation blocker.
 
-2. **Key activation interval.** `issuer_key_versions` has `activated_at` and `effective_until`, but no distinct `effective_from`. Do not assume that registration time, activation time, and policy effective-start time are interchangeable. Before ACTIVE, define whether `activated_at` is the authoritative effective start or add an explicit `effective_from`; require the approved validity policy and enforce that key use is bounded by issuer recognition and any applicable mandate/key policy (INV-07 and INV-08).
+2. **Key activation interval — field gap closed; temporal policy remains open.** The illustrative `issuer_key_versions` shape now includes `effective_from` separately from `registered_at` and `activated_at` (Section 13.2). Before ACTIVE, the policy must still define the activation/effective-start relationship, interval boundaries, future-dated activation, expiry policy, and issuer/mandate validity bounds (INV-07 and INV-08).
 
 3. **Key and terminal-state transition enforcement.** The table CHECK permits each listed state but cannot prevent a later version from moving COMPROMISED back to ACTIVE, or REVOKED/EXPIRED records from being recreated under the same stable identity. The transition validator must enforce the state machines and terminality (INV-10, INV-11, INV-18). The future migration should include database-level defensive constraints/triggers where feasible, plus negative tests; application prose alone is not enforcement.
 
@@ -635,7 +635,7 @@ These observations validate only the listed SQL expression/type semantics. They 
 
 ### 12.4 Review disposition
 
-The design remains **Draft and not migration-ready**. The core architecture is broadly consistent with the governance, threat, data-model, and invariant documents, but the gaps in 12.2 must be resolved in a consolidated schema proposal and mapped to executable synthetic tests before migrations are authored.
+The inventory and explicit key-start-field gaps in items 1 and 2 have been clarified in Section 13. The remaining items 3–10 are still unresolved design requirements; some are domain-service or operational controls rather than SQL-only changes. The design remains **Draft and not migration-ready**. Before migrations are authored, the remaining applicable decisions must be resolved in a consolidated schema proposal and mapped to executable synthetic tests.
 
 No runtime behavior, real trust authority, or production integration is approved by this review.
 
