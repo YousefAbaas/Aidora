@@ -2,7 +2,7 @@
 
 **Status:** design proposal for review; not an implemented trust or governance system.  
 **Scope:** the isolated synthetic community-policy API prototype in this directory.  
-**Last updated:** 2026-11-24
+**Last updated:** 2026-12-01
 
 ## 1. Purpose
 
@@ -397,3 +397,24 @@ Do not mark issuer governance as implemented until all of the following are true
 - A separate, explicit decision authorizes any real-world pilot.
 
 Until then, the only supported use remains synthetic local experimentation.
+
+
+## 16. Authority separation and protection against unilateral control
+
+The role list in Section 3 is a conceptual trust model, not a permission to concentrate the complete trust lifecycle in one operator or institution. Before any real use, the accountable host and affected communities must define a separation-of-authority arrangement that prevents one person or organization from unilaterally:
+
+- defining or claiming the community mandate;
+- registering that mandate and binding issuer keys to it;
+- controlling issuer private-key custody and evidence issuance;
+- controlling the registry signing trust anchor and publishing registry snapshots;
+- independently verifying its own changes;
+- suspending/revoking challenges against its own authority; and
+- deciding appeals or complaints about its own conduct.
+
+At minimum, high-impact changes to issuer recognition, mandate scope, key activation, registry trust anchors, and revocation authority require independently attributable proposal and approval steps. The verifier/operator must not be able to create a mandate merely by configuring a key. A key custodian must not be able to expand the mandate that authorizes the key. A registry signer must not be able to approve its own trust-anchor rotation. The same principal must not both request and approve a protected change; where the approved operation profile requires three-way separation, requester, reviewer, and approver must be distinct authenticated principals.
+
+The affected community/governance body retains authority over how its representation, participation, mandate, dissent, withdrawal, and appeal processes are defined. This does not mean that a technical registry operator, host, funder, or external reviewer may appoint itself as that body's representative. The accountable host and affected people must document who can challenge a decision, who independently hears the challenge, and how conflicts of interest are handled.
+
+Where the size or capacity of a community makes full organizational separation impractical, any exception must be explicitly agreed by the affected governance body, narrowly scoped, time-limited, and accompanied by compensating controls such as dual control, independent external oversight, transparent decision records, and an appeal route outside the actor whose decision is challenged. Convenience or operational ownership alone is not sufficient justification.
+
+These controls are governance requirements, not database permissions that the current prototype implements. The exact roles, appointment process, quorum, independence standard, and appeal mechanism remain unresolved and must not be invented by developers.
