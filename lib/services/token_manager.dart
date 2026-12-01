@@ -65,8 +65,13 @@ class TokenManager {
   }
 
   /// Force-refresh immediately after an HTTP 401 Unauthorized response.
+  @visibleForTesting
+  static Future<bool> Function()? forceRefreshOverride;
+
   Future<bool> forceRefresh() {
-    debugPrint('ðŸ”„ Force-refresh triggered by HTTP 401');
+    final override = forceRefreshOverride;
+    if (override != null) return override();
+    debugPrint('Force-refresh triggered by HTTP 401');
     return _dedupedRefresh();
   }
 
